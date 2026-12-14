@@ -1850,6 +1850,67 @@ describe.each(["networks", "volumes"] as const)("managed %s", (kind) => {
     );
   });
 
+  it.each(network ? ["receipt 404", "receipt mismatch", "EOF 404", "EOF mismatch"] : ["receipt timestamp"])(
+    "discards an unconfirmed allocation identity after %s",
+    async (failure) => {
+      const lost = failure.startsWith("EOF");
+      const calls: string[] = [];
+      let info: Record<string, unknown> | undefined;
+      let provisional: object;
+      let name: string;
+      const error = failure.endsWith("404") ? "ownership check failed" : "ownership mismatch";
+      const create: RequestListener = async (req, res) => {
+        const body = (await json(req)) as Record<string, unknown>;
+        name = body[nameKey] as string;
+        info = { ...body, ...identity };
+        provisional = { ...info, ...(network ? { id: provisionalId } : { CreatedAt: "2025-01-01T00:00:00Z" }) };
+        return lost ? res.destroy() : res.end(JSON.stringify(provisional));
+      };
+      const inspect: RequestListener = (req, res) => {
+        if (lost && calls.length === 2) {
+          return res.end(JSON.stringify(provisional));
+        }
+        if (req.url?.endsWith(`/${provisionalId}/json`) && failure.endsWith("404")) {
+          return res.writeHead(404).end();
+        }
+        res.end(JSON.stringify(info));
+      };
+      await serve(
+        (req, res) => {
+          if (req.method === "POST") {
+            calls.push(`POST ${req.url}`);
+            return create(req, res);
+          }
+          if (!info) {
+            return res.writeHead(404).end();
+          }
+          calls.push(`${req.method} ${req.url}`);
+          if (req.method === "DELETE") {
+            info = undefined;
+            return res.end("[]");
+          }
+          return inspect(req, res);
+        },
+        async (api) => {
+          const ownership = new Ownership(api);
+          const pending = allocate(kind, (action) => ownership.dispatch(action));
+          await expect(pending).rejects.toThrow(lost ? "Unix socket" : error);
+          await ownership.cleanup();
+          const route = `/v5.4.2/libpod/${kind}`;
+          const byName = `GET ${route}/${name}/json`;
+          expect(calls).toEqual([
+            `POST ${route}/create`,
+            ...(lost ? [byName] : []),
+            network ? `GET ${route}/${provisionalId}/json` : byName,
+            byName,
+            ...(network ? [`GET ${route}/${id}/json`, byName] : []),
+            `DELETE ${route}/${name}`,
+          ]);
+        }
+      );
+    }
+  );
+
   it.each(["lost", "timeout", "generic", "wrong name", "malformed", "bad receipt", "wrong owner receipt"])(
     "reconciles %s once despite lag, stale and mismatched observations",
     async (failure) => {

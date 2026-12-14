@@ -249,11 +249,17 @@ export class Ownership {
       // Keep uncertain creates reserved for reconciliation by name on EOF.
       throw error;
     }
-    this.pin(entry, receipt);
-    if (!entry.id || !(await this.verify(entry))) {
+    const provisional = { ...entry };
+    this.pin(provisional, receipt);
+    return this.confirmCreate(entry, provisional);
+  }
+
+  private async confirmCreate(entry: Reservation, provisional: Reservation): Promise<string> {
+    if (!provisional.id || !(await this.verify(provisional))) {
       throw new Error("Podman create ownership check failed");
     }
-    return entry.id;
+    Object.assign(entry, provisional);
+    return provisional.id;
   }
 
   private async createContainer(
@@ -275,12 +281,7 @@ export class Ownership {
       }
       try {
         const id = resourceId(parseJson<Inspection>(text)?.Id ?? "");
-        const provisional = { ...entry, id };
-        if (!(await this.verify(provisional))) {
-          throw new Error("Podman create ownership check failed");
-        }
-        Object.assign(entry, provisional);
-        return id;
+        return await this.confirmCreate(entry, { ...entry, id });
       } catch (error) {
         if (shared) {
           throw new LostResponse((error as Error).message, { cause: error });
@@ -390,16 +391,17 @@ export class Ownership {
   }
 
   private async reclaim(entry: Reservation): Promise<void> {
-    const recovered = !entry.id;
-    const info = await this.verify(entry);
+    const recoveringNetwork = entry.kind === "networks" && !entry.id;
+    const candidate = recoveringNetwork ? { ...entry } : entry;
+    const info = await this.verify(candidate);
     if (!info) {
       if (entry.id && entry.kind !== "volumes" && entry.kind !== "networks") {
         this.reservations.delete(entry);
       }
       return;
     }
-    if (recovered && entry.kind === "networks" && !(await this.verify(entry))) {
-      return;
+    if (recoveringNetwork) {
+      await this.confirmCreate(entry, candidate);
     }
     if (entry.kind === "containers" && info.State?.Running) {
       await this.api.json(`containers/${entry.id}/stop`, { method: "POST", query: { timeout: 1 } });
