@@ -1,15 +1,11 @@
-import { existsSync, promises as fs } from "node:fs";
-import path from "node:path";
-import { Readable } from "node:stream";
-import dockerIgnore from "@balena/dockerignore";
 import AsyncLock from "async-lock";
 import byline from "byline";
 import type Dockerode from "dockerode";
 import type { ImageBuildOptions, ImageInspectInfo } from "dockerode";
-import tar from "tar-fs";
 import { buildLog, log, pullLog } from "../../../common";
 import { getAuthConfig } from "../../auth/get-auth-config";
 import type { ImageName } from "../../image-name";
+import { packContext } from "./build-context";
 import type { ImageClient } from "./image-client";
 
 export class DockerImageClient implements ImageClient {
@@ -24,8 +20,7 @@ export class DockerImageClient implements ImageClient {
   async build(context: string, opts: ImageBuildOptions): Promise<void> {
     try {
       log.debug(`Building image "${opts.t}" with context "${context}"...`);
-      const tarPackOptions = await this.createTarPackOptions(context, opts.dockerfile ?? "Dockerfile");
-      const tarStream = Readable.from(tar.pack(context, tarPackOptions));
+      const tarStream = await packContext(context, opts.dockerfile);
       await new Promise<void>((resolve) => {
         this.dockerode
           .buildImage(tarStream, opts)
@@ -45,56 +40,6 @@ export class DockerImageClient implements ImageClient {
       log.error(`Failed to build image: ${err}`);
       throw err;
     }
-  }
-
-  private async createTarPackOptions(context: string, dockerfileName: string): Promise<{ entries?: string[] }> {
-    const dockerIgnoreFilePath = path.join(context, ".dockerignore");
-    if (!existsSync(dockerIgnoreFilePath)) {
-      return {};
-    }
-
-    const dockerIgnorePatterns = await fs.readFile(dockerIgnoreFilePath, { encoding: "utf-8" });
-    const instance = dockerIgnore({ ignorecase: false });
-    instance.add(dockerIgnorePatterns);
-    const allEntries = await this.listContextEntries(context);
-    const includedEntries = instance.filter(allEntries);
-
-    const dockerfilePath = this.normalizePathForDockerIgnore(path.normalize(dockerfileName));
-    if (!includedEntries.includes(dockerfilePath)) {
-      includedEntries.push(dockerfilePath);
-    }
-
-    return { entries: includedEntries };
-  }
-
-  private async listContextEntries(context: string): Promise<string[]> {
-    const entries: string[] = [];
-    const directoriesToVisit = [""];
-
-    while (directoriesToVisit.length > 0) {
-      const directory = directoriesToVisit.pop();
-      if (directory === undefined) {
-        continue;
-      }
-
-      const absoluteDirectory = directory.length > 0 ? path.join(context, directory) : context;
-      const directoryEntries = await fs.readdir(absoluteDirectory, { withFileTypes: true });
-
-      for (const directoryEntry of directoryEntries) {
-        const relativeEntry = directory.length > 0 ? path.join(directory, directoryEntry.name) : directoryEntry.name;
-        if (directoryEntry.isDirectory()) {
-          directoriesToVisit.push(relativeEntry);
-        } else {
-          entries.push(this.normalizePathForDockerIgnore(relativeEntry));
-        }
-      }
-    }
-
-    return entries;
-  }
-
-  private normalizePathForDockerIgnore(aPath: string): string {
-    return aPath.replace(/\\/gu, "/");
   }
 
   async inspect(imageName: ImageName): Promise<ImageInspectInfo> {

@@ -1,5 +1,7 @@
 import type Dockerode from "dockerode";
 import type { ContainerInspectInfo } from "dockerode";
+import { getContainerRuntimeClient } from "../container-runtime";
+import { LibpodContainerClient } from "../container-runtime/libpod/container";
 import { StartupCheckStrategy, type StartupStatus } from "./startup-check-strategy";
 
 export class OneShotStartupCheckStrategy extends StartupCheckStrategy {
@@ -15,6 +17,17 @@ export class OneShotStartupCheckStrategy extends StartupCheckStrategy {
     }
 
     return this.isDockerTimestampNonEmpty(state.StartedAt) && this.isDockerTimestampNonEmpty(state.FinishedAt);
+  }
+
+  public override async waitUntilReady(container: Dockerode.Container): Promise<void> {
+    const client = await getContainerRuntimeClient();
+    if (!(client.container instanceof LibpodContainerClient)) {
+      return super.waitUntilReady(container);
+    }
+    const code = await client.container.wait(container, this.startupTimeoutMs);
+    if (code !== 0) {
+      throw new Error(`Container failed to start for ${container.id}: exit code ${code}`);
+    }
   }
 
   public async checkStartupState(dockerClient: Dockerode, containerId: string): Promise<StartupStatus> {

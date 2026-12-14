@@ -1,0 +1,1604 @@
+import { execFile, fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer, type RequestListener, type Server } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import { json, text } from "node:stream/consumers";
+import { pipeline } from "node:stream/promises";
+import { promisify } from "node:util";
+import tar from "tar-fs";
+import type { InspectResult } from "../../index";
+import { ImageName } from "../image-name";
+import { podmanClient } from "./client";
+import { LibpodContainerClient } from "./container";
+import { LibpodImageClient } from "./image";
+import { Ownership } from "./ownership";
+import { Session } from "./session";
+import { logs } from "./streams";
+import { Libpod, socketPath } from "./transport";
+
+async function serve(handler: RequestListener, test: (api: Libpod, server: Server) => Promise<void>) {
+  const dir = await mkdtemp(join(tmpdir(), "tc-libpod-"));
+  const socket = join(dir, "api");
+  const server = createServer(handler).listen(socket);
+  try {
+    await once(server, "listening");
+    await test(new Libpod(socket), server);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+let dir: string;
+beforeAll(async () => {
+  dir = await mkdtemp(join(__dirname, ".tc-helper-"));
+  const tsc = join(dirname(require.resolve("typescript/package.json")), "bin/tsc");
+  await promisify(execFile)(
+    process.execPath,
+    [
+      tsc,
+      "--ignoreConfig",
+      "--noCheck",
+      "--module",
+      "commonjs",
+      "--target",
+      "es2023",
+      "--esModuleInterop",
+      "--outDir",
+      dir,
+      join(__dirname, "helper.ts"),
+    ],
+    { timeout: 10000 }
+  );
+}, 15000);
+afterAll(async () => {
+  if (dir) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("gates the real cleanup helper on readiness and drains a lost receipt after IPC EOF", {
+  timeout: 20000,
+}, async () => {
+  const id = "f".repeat(64);
+  let rootless = false;
+  let accepted = false;
+  let info: object | undefined;
+  let failLookup = true;
+  const deletes: string[] = [];
+  const events = new EventEmitter();
+  await serve(
+    async (req, res) => {
+      if (req.url?.endsWith("/info")) {
+        return res.end(
+          JSON.stringify({ version: { Version: "5.4.2", APIVersion: "5.4.2" }, host: { security: { rootless } } })
+        );
+      }
+      if (req.method === "POST") {
+        accepted = true;
+        const spec = (await json(req)) as { labels: object };
+        events.emit("started");
+        await once(events, "release");
+        info = { Id: id, Name: "probe", Config: { Labels: spec.labels } };
+        return res.destroy();
+      }
+      if (req.method === "DELETE") {
+        deletes.push(req.url ?? "");
+        info = undefined;
+        return res.end("[]");
+      }
+      if (failLookup) {
+        failLookup = false;
+        return res.writeHead(503).end();
+      }
+      if (!info) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify(info));
+    },
+    async (api) => {
+      const action = { op: "create", kind: "containers", name: "probe", spec: {} };
+      for (rootless of [false, true]) {
+        const helper = fork(join(dir, "libpod/helper.js"), [api.socket], { env: {}, execArgv: [], timeout: 5000 });
+        const exit = once(helper, "exit");
+        try {
+          const [ready] = await once(helper, "message", { signal: AbortSignal.timeout(3000) });
+          if (!rootless) {
+            expect(ready.error).toContain("rootless");
+            expect(accepted).toBe(false);
+          } else {
+            expect(ready.result).toBe("ready");
+            helper.send({ id: 1, action });
+            await once(events, "started", { signal: AbortSignal.timeout(3000) });
+            helper.disconnect();
+            events.emit("release");
+          }
+          expect(await exit).toEqual([0, null]);
+        } finally {
+          events.emit("release");
+          if (helper.exitCode === null && helper.signalCode === null) {
+            helper.kill();
+          }
+        }
+      }
+      expect(deletes).toEqual([`/v5.4.2/libpod/containers/${id}`]);
+    }
+  );
+});
+
+it("runs owned container operations through a verified session and rejects duplicate removal", {
+  timeout: 15000,
+}, async () => {
+  const id = "a".repeat(64);
+  let info: object | undefined;
+  let deletes = 0;
+  let rootless = false;
+  const frame = Buffer.from([1, 0, 0, 0, 0, 0, 0, 1, 65, 2, 0, 0, 0, 0, 0, 0, 1, 66]);
+  const serveStreams: RequestListener = async (req, res) => {
+    const route = (req.url ?? "").split("?")[0];
+    if (route.endsWith("/exec")) {
+      return res.end(JSON.stringify({ Id: id }));
+    }
+    if (route.includes("/exec/")) {
+      return res.end(JSON.stringify({ Running: false, ExitCode: 23 }));
+    }
+    if (route.endsWith("/logs")) {
+      return res.end(frame);
+    }
+    if (route.endsWith("/wait")) {
+      return res.end("23");
+    }
+    if (req.method === "PUT") {
+      await text(req);
+      return res.end();
+    }
+    return res.end("contents");
+  };
+  await serve(
+    async (req, res) => {
+      const route = (req.url ?? "").split("?")[0];
+      if (route.endsWith("/info")) {
+        return res.end(
+          JSON.stringify({ version: { Version: "5.4.2", APIVersion: "5.4.2" }, host: { security: { rootless } } })
+        );
+      }
+      if (route.endsWith("/create")) {
+        const spec = (await json(req)) as { name: string; labels: object };
+        info = { Id: id, Name: spec.name, Config: { Labels: spec.labels }, NetworkSettings: {} };
+        return res.end(JSON.stringify({ Id: id }));
+      }
+      if (/\/(?:exec(?:\/.*)?|logs|wait|archive)$/.test(route)) {
+        return serveStreams(req, res);
+      }
+      if (req.method === "DELETE") {
+        deletes++;
+        info = undefined;
+        return res.end("[]");
+      }
+      if (!info) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify(info));
+    },
+    async (api, server) => {
+      server.on("upgrade", (_, peer) => {
+        peer.end(
+          Buffer.concat([
+            Buffer.from("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"),
+            frame,
+          ])
+        );
+      });
+      const helper = join(dir, "libpod/helper.js");
+      const failed = new Session(api.socket, helper);
+      const create = { op: "create", kind: "containers", name: "probe", spec: {} } as const;
+      await expect(failed.run(create)).rejects.toThrow(/rootless|unavailable/);
+      await expect(failed.run(create)).rejects.toThrow(/rootless|unavailable/);
+      expect(info).toBeUndefined();
+      rootless = true;
+      const session = new Session(api.socket, helper);
+      const client = new LibpodContainerClient(api, () => session);
+      try {
+        const container = await client.create({
+          Image: "probe",
+          name: "probe",
+          Env: ["KEY=value"],
+          HostConfig: {
+            Binds: ["/input:/input:ro"],
+            PortBindings: { "8080/tcp": [{ HostPort: "0" }] },
+            NetworkMode: "testnet",
+          },
+          NetworkingConfig: { EndpointsConfig: { testnet: { Aliases: ["web"] } } },
+        });
+        await client.start(container);
+        expect((await client.inspect(container)).Id).toBe(id);
+        await client.putArchive(container, Readable.from([Buffer.from("contents")]), "/");
+        expect(await text(await client.fetchArchive(container, "/"))).toBe("contents");
+        expect(await text(await client.logs(container))).toBe("AB");
+        expect(await client.exec(container, ["probe"], { env: { KEY: "value" } })).toEqual({
+          output: "AB",
+          stdout: "A",
+          stderr: "B",
+          exitCode: 23,
+        });
+        await client.restart(container);
+        expect(await client.wait(container, 2000)).toBe(23);
+        await client.stop(container);
+        const outcomes = await Promise.allSettled([client.remove(container), client.remove(container)]);
+        expect(outcomes.map((item) => item.status)).toEqual(["fulfilled", "rejected"]);
+        expect(deletes).toBe(1);
+      } finally {
+        session.close();
+      }
+      await expect(session.run(create)).rejects.toThrow("unavailable");
+    }
+  );
+});
+
+it("selects only the requested local socket", () => {
+  expect(socketPath({ CONTAINER_HOST: "unix:///tmp/service", XDG_RUNTIME_DIR: "/ignored" })).toBe("/tmp/service");
+  expect(socketPath({ XDG_RUNTIME_DIR: "/runtime", DOCKER_HOST: "unix:///ignored" })).toBe(
+    "/runtime/podman/podman.sock"
+  );
+  expect(socketPath({})).toBe(`/run/user/${process.geteuid?.()}/podman/podman.sock`);
+  for (const host of ["", "tcp://host", "unix://host/path", "unix:///tmp/foo?arg", "unix:///tmp/%00"]) {
+    expect(() => socketPath({ CONTAINER_HOST: host })).toThrow("Unix socket");
+  }
+});
+
+it.each([
+  {},
+  { version: { Version: "5.4.3" } },
+  { version: { Version: "5.4.2", APIVersion: "5.4.2" }, host: { security: { rootless: false } } },
+])("rejects incompatible /info responses", async (body) => {
+  await serve(
+    (_, res) => res.end(JSON.stringify(body)),
+    async (api) => {
+      await expect(api.info()).rejects.toThrow(/requires/);
+    }
+  );
+});
+
+it("retains upgrade head bytes and closes upgraded sockets on abort or timeout", async () => {
+  const upgradeDir = await mkdtemp(join(tmpdir(), "tc-upgrade-"));
+  const socket = join(upgradeDir, "api");
+  const server = createServer().listen(socket);
+  server.on("upgrade", (_, peer) => {
+    peer.on("error", () => peer.destroy());
+    peer.on("end", () => peer.destroy());
+    peer.resume();
+    peer.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nhead");
+  });
+  try {
+    await once(server, "listening");
+    for (const cancel of [true, false]) {
+      const controller = new AbortController();
+      const stream = await new Libpod(socket).stream("exec/probe/start", {
+        method: "POST",
+        upgrade: true,
+        timeout: cancel ? 2000 : 250,
+        signal: controller.signal,
+      });
+      const reader = stream[Symbol.asyncIterator]();
+      expect((await reader.next()).value.toString()).toBe("head");
+      if (cancel) {
+        controller.abort();
+      }
+      await expect(reader.next()).rejects.toThrow(/cancelled or timed out/);
+    }
+  } finally {
+    server.close();
+    await rm(upgradeDir, { recursive: true, force: true });
+  }
+});
+
+it("blocks traversal and cancels an unresponsive request", async () => {
+  await serve(
+    () => {},
+    async (api) => {
+      for (const input of ["../info", "images/%2e%2e/json", "images/../../info", "images/a?b", "images/a\\b"]) {
+        await expect(api.json(input)).rejects.toThrow("Invalid Podman route");
+      }
+      await expect(api.json("info", { timeout: 50 })).rejects.toThrow("timed out");
+    }
+  );
+});
+
+it("checks the cache and rejects embedded pull errors without disclosing registry details", async () => {
+  const routes: string[] = [];
+  await serve(
+    (req, res) => {
+      routes.push(`${req.method} ${req.url}`);
+      if (req.method === "GET") {
+        res.writeHead(404).end();
+      } else {
+        res.end('{"error":"registry-secret"}\n{"id":"partial"}\n');
+      }
+    },
+    async (api) => {
+      const client = new LibpodImageClient(api, async () => undefined);
+      await expect(client.pull(ImageName.fromString("example.org/org/image:1"))).rejects.toThrow(
+        /^Podman image pull failed or returned an incomplete report$/
+      );
+      expect(routes).toEqual([
+        "GET /v5.4.2/libpod/images/example.org/org/image:1/exists",
+        "POST /v5.4.2/libpod/images/pull?reference=example.org%2Forg%2Fimage%3A1&policy=missing",
+      ]);
+    }
+  );
+});
+
+it("verifies a network by ID and exact name and respects attached containers", async () => {
+  const id = "b".repeat(64);
+  const calls: string[] = [];
+  let network: object | undefined;
+  let replaced = false;
+  await serve(
+    async (req, res) => {
+      calls.push(`${req.method} ${req.url?.split("/libpod/")[1]}`);
+      if (req.method === "POST") {
+        network = { id, ...((await json(req)) as object) };
+      } else if (req.method === "DELETE") {
+        return res.writeHead(409).end();
+      } else if (replaced && req.url?.endsWith("/probe/json")) {
+        return res.end(JSON.stringify({ ...network, id: "c".repeat(64) }));
+      }
+      res.end(JSON.stringify(network));
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      await ownership.dispatch({ op: "create", kind: "networks", name: "probe", spec: {} });
+      const action = { op: "remove", kind: "networks", id } as const;
+      await expect(ownership.dispatch(action)).rejects.toThrow("409");
+      expect(calls.slice(-3)).toEqual([`GET networks/${id}/json`, "GET networks/probe/json", "DELETE networks/probe"]);
+      replaced = true;
+      await expect(ownership.dispatch(action)).rejects.toThrow("mismatch");
+      expect(calls.filter((call) => call.startsWith("DELETE"))).toHaveLength(1);
+    }
+  );
+});
+
+it("leaves short-name resolution to Podman without looking up or forwarding credentials", async () => {
+  const references = ["alpine:3.20", `team/image@sha256:${"a".repeat(64)}`, "team/image:1"];
+  const pulls: unknown[] = [];
+  const lookups: string[] = [];
+  const credentials = async (registryAddress: string) => {
+    lookups.push(registryAddress);
+    return { registryAddress, identityToken: "synthetic" };
+  };
+  await serve(
+    withInfo((req, res) => {
+      if (req.method === "GET") {
+        return res.writeHead(404).end();
+      }
+      const url = new URL(req.url ?? "", "http://localhost");
+      pulls.push([url.searchParams.get("reference"), req.headers["x-registry-auth"], req.headers["x-registry-config"]]);
+      res.end(JSON.stringify({ id: "b".repeat(64) }));
+    }),
+    async (api) => {
+      const session = new Session(api.socket, join(dir, "libpod/helper.js"));
+      const client = new LibpodImageClient(api, credentials, () => session);
+      try {
+        await client.pull(ImageName.fromString(references[0]));
+        await client.pull(ImageName.fromString(references[1]));
+        await client.pull(new ImageName("team", "image", "1"), { force: true });
+        expect(pulls).toEqual(references.map((reference) => [reference, undefined, undefined]));
+        expect(lookups).toEqual([]);
+      } finally {
+        session.close();
+      }
+    }
+  );
+});
+
+it("scopes native pull credentials to the explicit host and Docker Hub aliases", async () => {
+  const headers: unknown[] = [];
+  const host = "registry.example:5000";
+  const hub = "https://index.docker.io/v1/";
+  const lookups: string[] = [];
+  const credentials = async (registryAddress: string) => {
+    lookups.push(registryAddress);
+    if (registryAddress === "docker.io") {
+      return undefined;
+    }
+    return {
+      registryAddress: registryAddress === "other.example" ? host : registryAddress,
+      identityToken: registryAddress,
+    };
+  };
+  await serve(
+    (req, res) => {
+      const header = req.headers["x-registry-auth"];
+      headers.push(header && JSON.parse(Buffer.from(String(header), "base64url").toString()));
+      res.end('{"id":"done"}');
+    },
+    async (api) => {
+      const client = new LibpodImageClient(api, credentials);
+      for (const reference of [
+        `REGISTRY.example:5000/org/image@sha256:${"a".repeat(64)}`,
+        "docker.io/org/image",
+        "other.example/org/image",
+      ]) {
+        await client.pull(ImageName.fromString(reference), { force: true });
+      }
+      expect(lookups).toEqual([host, "docker.io", hub, "other.example"]);
+      expect(headers).toEqual([{ identitytoken: host }, { identitytoken: hub }, undefined]);
+    }
+  );
+});
+
+it("sends only a padded URL-safe credential object on a native pull", async () => {
+  const credentials = { username: "user", password: "???>>>!" };
+  const headers: unknown[] = [];
+  await serve(
+    (req, res) => {
+      headers.push(req.headers["x-registry-auth"], req.headers["x-registry-config"]);
+      if (req.method === "GET") {
+        return res.writeHead(404).end();
+      }
+      res.end('{"id":"done"}\n');
+    },
+    async (api) => {
+      const client = new LibpodImageClient(api, async (registryAddress) => {
+        expect(registryAddress).toBe("example.org");
+        return { registryAddress, ...credentials };
+      });
+      await client.pull(ImageName.fromString("example.org/org/image:1"));
+      const encoded = String(headers[2]);
+      expect(headers).toEqual([undefined, undefined, expect.stringMatching(/^[\w-]+=+$/), undefined]);
+      expect(encoded.length % 4).toBe(0);
+      expect(JSON.parse(Buffer.from(encoded, "base64url").toString())).toEqual(credentials);
+    }
+  );
+});
+
+it("reports the verified native endpoint and rejects unsupported requests before allocating", {
+  concurrent: false,
+}, async () => {
+  const calls: string[] = [];
+  await serve(
+    (req, res) => {
+      calls.push(req.url ?? "");
+      res.end(
+        JSON.stringify({
+          version: { Version: "5.4.2", APIVersion: "5.4.2" },
+          host: { security: { rootless: true }, os: "linux", arch: "amd64", cpus: 4, memTotal: 4096 },
+        })
+      );
+    },
+    async (api) => {
+      vi.stubEnv("CONTAINER_HOST", `unix://${api.socket}`);
+      const client = await podmanClient();
+      expect(client.provider).toBe("podman");
+      expect(client.info.containerRuntime.remoteSocketPath).toBe(api.socket);
+      expect(() => client.container.dockerode).toThrow("unsupported");
+      await expect(client.network.remove(client.network.getById("a".repeat(64)))).rejects.toThrow("Unowned");
+      await expect(client.container.create({ HostConfig: { Privileged: true } })).rejects.toThrow("unsupported");
+      await expect(client.container.create({ HostConfig: { AutoRemove: true } })).rejects.toThrow("unsupported");
+      await expect(client.container.create({ HostConfig: { Binds: ["vol:relative:rw"] } })).rejects.toThrow(
+        "unsupported"
+      );
+      await expect(
+        client.container.create({
+          HostConfig: { NetworkMode: "host" },
+          NetworkingConfig: { EndpointsConfig: { host: { Aliases: ["peer"] } } },
+        })
+      ).rejects.toThrow("unsupported");
+      const image = ImageName.fromString("example.org/org/image:1");
+      await expect(client.image.pull(image, { force: true, platform: "unsupported" })).rejects.toThrow("unsupported");
+      expect(calls).toEqual(["/v5.4.2/libpod/info"]);
+    }
+  );
+});
+
+describe("native public adapter", { concurrent: false }, () => {
+  const image = "localhost/probe:test";
+  const id = "a".repeat(64);
+  const networkId = "b".repeat(64);
+
+  async function withProvider(handler: RequestListener, test: (lib: typeof import("../../index")) => Promise<void>) {
+    await serve(handler, async (api) => {
+      vi.stubEnv("TESTCONTAINERS_PROVIDER", "podman");
+      vi.stubEnv("CONTAINER_HOST", `unix://${api.socket}`);
+      vi.stubEnv("DOCKER_HOST", `unix://${api.socket}`);
+      vi.stubEnv("DOCKER_AUTH_CONFIG", "{}");
+      vi.resetModules();
+      const sessions: Session[] = [];
+      // Source tests have no adjacent helper.js. Use the same compiled helper as the IPC tests.
+      vi.doMock("./session", () => ({
+        Session: class extends Session {
+          constructor(socket: string) {
+            super(socket, join(dir, "libpod/helper.js"));
+            sessions.push(this);
+          }
+        },
+      }));
+      try {
+        await test(await import("../../index.js"));
+      } finally {
+        vi.doUnmock("./session");
+        for (const session of sessions) {
+          session.close();
+        }
+      }
+    });
+  }
+
+  function serverInfo(rootless = true) {
+    return JSON.stringify({ version: { Version: "5.4.2", APIVersion: "5.4.2" }, host: { security: { rootless } } });
+  }
+
+  it("fails closed on a rootful endpoint and rejects Docker-only features before allocation", async () => {
+    const calls: string[] = [];
+    await withProvider(
+      (req, res) => {
+        calls.push(`${req.method} ${req.url}`);
+        res.end(serverInfo(calls.length > 1));
+      },
+      async ({
+        getContainerRuntimeClient,
+        getReaper,
+        TestContainers,
+        DockerComposeEnvironment,
+        GenericContainer,
+        Wait,
+      }) => {
+        await expect(new GenericContainer(image).start()).rejects.toThrow("rootless");
+        const client = await getContainerRuntimeClient();
+        expect(client.provider).toBe("podman");
+        expect(await getContainerRuntimeClient()).toBe(client);
+        await expect(getReaper(client)).rejects.toThrow("Ryuk is unsupported");
+        await expect(TestContainers.exposeHostPorts(8080)).rejects.toThrow("forwarding is unsupported");
+        await expect(new DockerComposeEnvironment(dir, "compose.yml").up()).rejects.toThrow("Compose is unsupported");
+        const { LogWaitStrategy } = await import("../../wait-strategies/log-wait-strategy.js");
+        class CustomWait extends LogWaitStrategy {}
+        const custom = new CustomWait("ok", 1);
+        await expect(
+          new GenericContainer(image).withWaitStrategy(Wait.forAll([Wait.forLogMessage("ok"), custom])).start()
+        ).rejects.toThrow("Custom Dockerode waits");
+        await expect(new GenericContainer(image).withNetworkAliases("web").start()).rejects.toThrow("Aliases without");
+        for (const container of [
+          new GenericContainer(image).withReuse(),
+          new GenericContainer(image).withAutoCleanup(false),
+          new GenericContainer(image).withAutoRemove(false),
+        ]) {
+          await expect(container.start()).rejects.toThrow("cleanup opt-out");
+        }
+        await expect(GenericContainer.fromDockerfile(dir).build("example.org/probe:test")).rejects.toThrow(
+          "explicit localhost"
+        );
+        await expect(GenericContainer.fromDockerfile(dir, "../Dockerfile").build(image)).rejects.toThrow(
+          "inside the build context"
+        );
+        expect(calls).toEqual(Array(2).fill("GET /v5.4.2/libpod/info"));
+      }
+    );
+  });
+
+  it("rejects native context aliases before sending a build", async () => {
+    const context = await mkdtemp(join(dir, "context-"));
+    const fixture = await mkdtemp(join(dir, "fixture-"));
+    await writeFile(join(fixture, "Dockerfile"), "FROM scratch");
+    await writeFile(join(context, "Dockerfile"), "FROM scratch");
+    let posts = 0;
+    await withProvider(
+      withInfo((req, res) => {
+        if (req.method === "POST") {
+          posts++;
+        }
+        res.writeHead(400).end();
+      }),
+      async ({ GenericContainer }) => {
+        const build = (file = "Dockerfile") =>
+          GenericContainer.fromDockerfile(context, file).build(`localhost/context:${randomUUID()}`, {
+            deleteOnExit: false,
+          });
+        await symlink(fixture, join(context, "nested"));
+        await expect(build("nested/Dockerfile")).rejects.toThrow("inside the build context");
+        await symlink(join(fixture, "Dockerfile"), join(context, ".dockerignore"));
+        await expect(build()).rejects.toThrow("inside the build context");
+        await rm(join(context, ".dockerignore"));
+        await writeFile(join(context, ".dockerignore"), "*.tmp");
+        await writeFile(join(context, "nested\\Dockerfile"), "fixture");
+        await expect(build()).rejects.toThrow("build context");
+        await rm(join(context, "nested"));
+        await expect(build()).rejects.toThrow("build context");
+        expect(posts).toBe(0);
+      }
+    );
+  });
+
+  function writeLogs(name: string, res: Parameters<RequestListener>[1]) {
+    if (name === "broken") {
+      return res.end(Buffer.from([3, 0, 0, 0, 0, 0, 0, 1, 65]));
+    }
+    if (name === "silent") {
+      return res.flushHeaders();
+    }
+    return res.end(Buffer.concat([Buffer.from([1, 0, 0, 0, 0, 0, 0, 6]), Buffer.from("ready\n")]));
+  }
+
+  function containerRoutes() {
+    const actions: string[] = [];
+    const state = { running: false, spec: undefined as { name: string; labels: object } | undefined };
+    const handle: RequestListener = async (req, res) => {
+      const route = req.url?.split("?")[0].split("/libpod/")[1];
+      if (route === "containers/create") {
+        state.spec = (await json(req)) as typeof state.spec;
+        return res.end(JSON.stringify({ Id: id }));
+      }
+      if (!state.spec) {
+        return res.writeHead(404).end();
+      }
+      const { name, labels } = state.spec;
+      switch (`${req.method} ${route}`) {
+        case `GET containers/${id}/json`:
+          return res.end(
+            JSON.stringify({
+              Id: id,
+              Name: name,
+              Config: { Labels: labels },
+              NetworkSettings: {},
+              State: { Running: state.running },
+            })
+          );
+        case `GET containers/${id}/logs`:
+          return writeLogs(name, res);
+        case `POST containers/${id}/wait`:
+          return res.end(name === "success" ? "0" : "23");
+        case `POST containers/${id}/start`:
+          state.running = true;
+          actions.push(`start ${name}`);
+          return res.writeHead(204).end();
+        case `POST containers/${id}/stop`:
+          state.running = false;
+          actions.push(`stop ${name}`);
+          return res.writeHead(204).end();
+        case `DELETE containers/${id}`:
+          actions.push(`remove ${name}`);
+          state.spec = undefined;
+          return res.end("[]");
+      }
+      res.writeHead(404).end();
+    };
+    return { handle, actions, state };
+  }
+
+  it("builds and starts on a native network, exposes inspected state and removes only owned resources", async () => {
+    const context = await mkdtemp(join(dir, "public-"));
+    await writeFile(join(context, "Dockerfile"), "FROM scratch AS final");
+    let build: URLSearchParams | undefined;
+    const inspectImage: RequestListener = (req, res) => {
+      if (!build) {
+        return res.writeHead(404).end();
+      }
+      if (req.url?.endsWith("/exists")) {
+        return res.writeHead(204).end();
+      }
+      res.end(
+        JSON.stringify({ Id: id, RepoTags: [image], Labels: JSON.parse(build.get("labels") ?? "{}"), Config: {} })
+      );
+    };
+    let network: object | undefined;
+    const handleNetwork: RequestListener = (req, res) => {
+      if (req.method === "DELETE") {
+        network = undefined;
+        return res.end("[]");
+      }
+      if (!network) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify(network));
+    };
+    const { handle, state } = containerRoutes();
+    const deletes: string[] = [];
+    await withProvider(
+      async (req, res) => {
+        const url = new URL(req.url ?? "", "http://localhost");
+        const route = url.pathname.split("/libpod/")[1];
+        if (req.method === "DELETE") {
+          deletes.push(route);
+        }
+        switch (route) {
+          case "info":
+            return res.end(serverInfo());
+          case "build":
+            await text(req);
+            build = url.searchParams;
+            return res.end(JSON.stringify({ stream: id }));
+          case `images/${image}/json`:
+          case `images/${image}/exists`:
+            return inspectImage(req, res);
+          case "networks/create":
+            network = { id: networkId, ...((await json(req)) as object) };
+            return res.end(JSON.stringify(network));
+          default:
+            return route.startsWith("networks/") ? handleNetwork(req, res) : handle(req, res);
+        }
+      },
+      async ({ GenericContainer, Network }) => {
+        const builder = GenericContainer.fromDockerfile(context).withTarget("final").withCache(false);
+        const container = await builder.build(image, { deleteOnExit: false });
+        expect(build?.get("target")).toBe("final");
+        expect(build?.get("nocache")).toBe("true");
+        const net = await new Network().start();
+        expect(net.getId()).toBe(networkId);
+        expect(network).toMatchObject({ name: net.getName(), driver: "bridge", dns_enabled: true });
+        const started = await container.withName("probe").withNetwork(net).withNetworkAliases("web").start();
+        expect(state.spec).toMatchObject({ image, Networks: { [net.getName()]: { aliases: ["web"] } } });
+        expect(state.running).toBe(true);
+        expect(started.getId()).toBe(id);
+        expect(started.getName()).toBe("probe");
+        expect(started.getHost()).toBe("127.0.0.1");
+        expect(await text(await started.logs())).toBe("ready\n");
+        await expect(started.commit({ repo: "probe", tag: "copy" })).rejects.toThrow("Commit is unsupported");
+        await started.stop();
+        await started.stop();
+        await net.stop();
+        await expect(net.stop()).rejects.toThrow("Unowned");
+        expect(state.running).toBe(false);
+        expect(deletes).toEqual([`containers/${id}`, `networks/${net.getName()}`]);
+      }
+    );
+  });
+
+  it("propagates hook, exit status and log errors and cleans up after failed starts", async () => {
+    const { handle, actions } = containerRoutes();
+    await withProvider(
+      (req, res) => {
+        const route = req.url?.split("/libpod/")[1];
+        if (route === "info") {
+          return res.end(serverInfo());
+        }
+        if (route === `images/${image}/exists`) {
+          return res.writeHead(204).end();
+        }
+        return handle(req, res);
+      },
+      async ({ GenericContainer, Wait }) => {
+        class Probe extends GenericContainer {
+          protected override async containerStarting(info: InspectResult, reused: boolean) {
+            expect(info.state.running).toBe(true);
+            expect(reused).toBe(false);
+            throw new Error("probe hook failed");
+          }
+        }
+        await expect(new Probe(image).withName("hook").start()).rejects.toThrow("probe hook failed");
+        const run = (name: string) => new GenericContainer(image).withName(name);
+        await expect(run("failed").withWaitStrategy(Wait.forOneShotStartup()).start()).rejects.toThrow("exit code 23");
+        await expect(run("broken").withWaitStrategy(Wait.forLogMessage("A")).start()).rejects.toThrow(
+          "log stream failed"
+        );
+        await expect(
+          run("silent").withStartupTimeout(100).withWaitStrategy(Wait.forLogMessage("A")).start()
+        ).rejects.toThrow("not received after 100ms");
+        const ok = await run("success")
+          .withWaitStrategy(Wait.forAll([Wait.forLogMessage("ready"), Wait.forOneShotStartup()]))
+          .start();
+        await ok.stop();
+        expect(actions).toEqual(
+          ["hook", "failed", "broken", "silent", "success"].flatMap((name) => [
+            `start ${name}`,
+            `stop ${name}`,
+            `remove ${name}`,
+          ])
+        );
+      }
+    );
+  });
+});
+
+it("rejects fake handles without contacting the helper or socket", async () => {
+  const client = new LibpodContainerClient(new Libpod("/nonexistent"), () => {
+    throw new Error("unexpected helper");
+  });
+  const fake = client.getById("a".repeat(64));
+  for (const action of [
+    client.start(fake),
+    client.stop(fake),
+    client.restart(fake),
+    client.remove(fake),
+    client.exec(fake, ["true"]),
+    client.putArchive(fake, Readable.from([]), "/"),
+  ]) {
+    await expect(action).rejects.toThrow("Unowned");
+  }
+  for (const unsupported of [
+    () => client.attach(),
+    () => client.events(),
+    () => client.commit(),
+    () => client.list(),
+    () => client.fetchByLabel(),
+    () => client.connectToNetwork(),
+  ]) {
+    expect(unsupported).toThrow("unsupported");
+  }
+});
+
+it("reports failed log requests and truncated frames instead of a clean EOF", async () => {
+  let first = true;
+  await serve(
+    (_, res) => {
+      if (first) {
+        first = false;
+        return res.writeHead(500).end("private");
+      }
+      res.end(Buffer.from([1, 0, 0]));
+    },
+    async (api) => {
+      await expect(text(logs(api, "a".repeat(64)))).rejects.toThrow(/^Podman GET containers failed: HTTP 500$/);
+      await expect(text(logs(api, "a".repeat(64)))).rejects.toThrow(/^Podman log stream failed or timed out$/);
+    }
+  );
+});
+
+it.each([undefined, "2026-01-02T00:00:00Z"])(
+  "requires the pinned volume creation time on inspect (%s)",
+  async (created) => {
+    let volume: object | undefined;
+    await serve(
+      async (req, res) => {
+        if (req.method === "POST") {
+          volume = { ...((await json(req)) as object), CreatedAt: created };
+          return res.end(JSON.stringify({ Name: "probe", CreatedAt: "2026-01-01T00:00:00Z" }));
+        }
+        if (!volume) {
+          return res.writeHead(404).end();
+        }
+        res.end(JSON.stringify(volume));
+      },
+      async (api) => {
+        const ownership = new Ownership(api);
+        await expect(ownership.dispatch({ op: "create", kind: "volumes", name: "probe", spec: {} })).rejects.toThrow(
+          "ownership mismatch"
+        );
+      }
+    );
+  }
+);
+
+it("uses the verified helper for authenticated builds and retains an opted-out image", async () => {
+  const tag = "localhost/probe:retained";
+  const id = "a".repeat(64);
+  let image: object | undefined;
+  let auth: string | undefined;
+  const methods: string[] = [];
+  await serve(
+    async (req, res) => {
+      const url = new URL(req.url ?? "", "http://localhost");
+      methods.push(`${req.method} ${url.pathname}`);
+      if (url.pathname.endsWith("/info")) {
+        return res.end(
+          JSON.stringify({ version: { Version: "5.4.2", APIVersion: "5.4.2" }, host: { security: { rootless: true } } })
+        );
+      }
+      if (req.method === "POST") {
+        auth = req.headers["x-registry-config"]?.toString();
+        await text(req);
+        image = { Id: id, RepoTags: [tag], Labels: JSON.parse(url.searchParams.get("labels") ?? "{}") };
+        return res.end(JSON.stringify({ stream: `${id}\n` }));
+      }
+      if (!image) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify(image));
+    },
+    async (api) => {
+      const context = await mkdtemp(join(dir, "context-"));
+      await writeFile(join(context, "Dockerfile"), "FROM scratch");
+      const session = new Session(api.socket, join(dir, "libpod/helper.js"));
+      try {
+        const client = new LibpodImageClient(api, undefined, () => session);
+        const registryconfig = { "example.org": { username: "u", password: "p?" } };
+        await expect(client.build(context, { t: tag, version: "2" })).rejects.toThrow("unsupported");
+        await expect(client.build(context, { t: "wrong" })).rejects.toThrow("explicit localhost");
+        await client.build(context, { t: tag, registryconfig }, false);
+        expect(auth).toBe(
+          Buffer.from(JSON.stringify(registryconfig)).toString("base64").replaceAll("+", "-").replaceAll("/", "_")
+        );
+      } finally {
+        session.close();
+      }
+      expect(methods).toEqual([
+        "GET /v5.4.2/libpod/info",
+        `GET /v5.4.2/libpod/images/${tag}/json`,
+        "POST /v5.4.2/libpod/build",
+        `GET /v5.4.2/libpod/images/${tag}/json`,
+      ]);
+    }
+  );
+});
+
+async function helperPair(api: Libpod) {
+  const alias = join(dirname(api.socket), "alias");
+  await symlink(api.socket, alias);
+  return [api.socket, alias].map((socket) => new Session(socket, join(dir, "libpod/helper.js")));
+}
+
+const ready = JSON.stringify({
+  version: { Version: "5.4.2", APIVersion: "5.4.2" },
+  host: { security: { rootless: true } },
+});
+
+function withInfo(handle: RequestListener): RequestListener {
+  return (req, res) => (req.url?.endsWith("/info") ? res.end(ready) : handle(req, res));
+}
+
+it("guards native pull aliases against competing helpers and managed tags", async () => {
+  const name = `localhost/probe-${randomUUID()}:latest`;
+  const context = await mkdtemp(join(dir, "context-"));
+  await writeFile(join(context, "Dockerfile"), "FROM scratch");
+  const id = "a".repeat(64);
+  let labels: object | undefined;
+  let pulls = 0;
+  const events = new EventEmitter();
+  await serve(
+    withInfo(async (req, res) => {
+      const url = new URL(req.url ?? "", "http://localhost");
+      if (url.pathname.endsWith("/build")) {
+        await text(req);
+        events.emit("building");
+        await once(events, "commit");
+        labels = JSON.parse(url.searchParams.get("labels") ?? "{}");
+        return res.end(JSON.stringify({ stream: id }));
+      }
+      if (req.method === "POST") {
+        pulls++;
+        return res.end(JSON.stringify({ id }));
+      }
+      if (!labels) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify({ Id: id, RepoTags: [name], Labels: labels }));
+    }),
+    async (api) => {
+      const [first, second] = await helperPair(api);
+      const client = new LibpodImageClient(
+        api,
+        async () => undefined,
+        () => second
+      );
+      const image = ImageName.fromString(name.replace(":latest", ""));
+      const result = first.run({
+        op: "build",
+        kind: "images",
+        name,
+        context,
+        dockerfile: "Dockerfile",
+        deleteOnExit: false,
+      });
+      try {
+        await once(events, "building");
+        await expect(client.pull(image, { force: true })).rejects.toThrow("busy");
+        events.emit("commit");
+        await result;
+        await expect(client.pull(image, { force: true })).rejects.toThrow("managed");
+        await expect(client.pull(ImageName.fromString(name.slice(10)), { force: true })).rejects.toThrow("managed");
+        await client.pull(image);
+        expect(pulls).toBe(0);
+      } finally {
+        events.emit("commit");
+        first.close();
+        second.close();
+        await result.catch(() => undefined);
+      }
+    }
+  );
+});
+
+it("rejects unverifiable image tags before a forced pull", async () => {
+  const name = `localhost/probe:${randomUUID()}`;
+  let tags: unknown;
+  const writes: string[] = [];
+  await serve(
+    (req, res) => {
+      if (req.method !== "GET") {
+        writes.push(req.method ?? "");
+      }
+      res.end(JSON.stringify({ Id: "a".repeat(64), RepoTags: tags }));
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      for (tags of [`${name}-other`, [name, null], [`${name}-other`], [], null, undefined]) {
+        await expect(
+          ownership.dispatch({ op: "pull", kind: "images", name, reference: name, force: true })
+        ).rejects.toThrow("unverifiable");
+      }
+      expect(writes).toEqual([]);
+    }
+  );
+});
+
+it("rechecks the exact tag on helper admission and never claims a pulled image", async () => {
+  const name = `localhost/probe:${randomUUID()}`;
+  let current: object | undefined;
+  const id = "a".repeat(64);
+  const writes: string[] = [];
+  await serve(
+    (req, res) => {
+      if (req.method !== "GET") {
+        writes.push(req.method ?? "");
+        current = { Id: id, RepoTags: [name] };
+        if (writes.length === 2) {
+          return res.writeHead(408).end();
+        }
+        return res.end(JSON.stringify({ id }));
+      }
+      return current ? res.end(JSON.stringify(current)) : res.writeHead(404).end();
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      const action = { op: "pull", kind: "images", name, reference: name, force: false } as const;
+      await expect(ownership.dispatch({ ...action, name: "localhost/other:1" })).rejects.toThrow(
+        "Invalid Podman pull tag"
+      );
+      await expect(ownership.dispatch({ ...action, reference: `docker://${name}` })).rejects.toThrow(
+        "Invalid Podman image reference"
+      );
+      expect(await ownership.dispatch(action)).toBe(id);
+      expect(await ownership.dispatch(action)).toBe(id);
+      current = undefined;
+      await expect(ownership.dispatch(action)).rejects.toThrow("HTTP 408");
+      current = { Id: id, RepoTags: [name], Config: { Labels: { "org.testcontainers.libpod.owner": "other" } } };
+      await expect(ownership.dispatch({ ...action, force: true })).rejects.toThrow("managed");
+      await ownership.cleanup();
+      expect(writes).toEqual(["POST", "POST"]);
+    }
+  );
+});
+
+it("reconciles an ambiguous cold pull before another helper can build or reuse its tag", async () => {
+  const name = `localhost/probe:${randomUUID()}`;
+  const context = await mkdtemp(join(dir, "context-"));
+  await writeFile(join(context, "Dockerfile"), "FROM scratch");
+  const events = new EventEmitter();
+  let posts = 0;
+  let present = false;
+  await serve(
+    withInfo(async (req, res) => {
+      if (req.method === "POST") {
+        posts++;
+        return res.writeHead(408).end();
+      }
+      if (posts && !present) {
+        events.emit("checking");
+        await once(events, "commit");
+        present = true;
+      }
+      if (!present) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify({ Id: "a".repeat(64), RepoTags: [name] }));
+    }),
+    async (api) => {
+      const [first, second] = await helperPair(api);
+      const client = new LibpodImageClient(
+        api,
+        async () => undefined,
+        () => first
+      );
+      const image = ImageName.fromString(name);
+      const action = {
+        op: "build",
+        kind: "images",
+        name,
+        context,
+        dockerfile: "Dockerfile",
+        deleteOnExit: true,
+      } as const;
+      const result = client.pull(image);
+      try {
+        await once(events, "checking");
+        await expect(second.run(action)).rejects.toThrow("busy");
+        events.emit("commit");
+        await expect(result).rejects.toThrow("HTTP 408");
+        await expect(second.run(action)).rejects.toThrow("already exists");
+        await client.pull(image);
+        expect(posts).toBe(1);
+      } finally {
+        events.emit("commit");
+        first.close();
+        second.close();
+        await result.catch(() => undefined);
+      }
+    }
+  );
+});
+
+it.each(["success", "disconnect", "timeout"])(
+  "excludes a second helper through tag inspection, build and verified deletion across socket paths (%s)",
+  { timeout: 10000 },
+  async (outcome) => {
+    const lost = outcome !== "success";
+    const context = await mkdtemp(join(dir, "context-"));
+    await writeFile(join(context, "Dockerfile"), "FROM scratch");
+    const name = `localhost/probe:${randomUUID()}`;
+    const action = {
+      op: "build",
+      kind: "images",
+      name,
+      context,
+      dockerfile: "Dockerfile",
+      deleteOnExit: true,
+    } as const;
+    const id = "a".repeat(64);
+    const tags = new Set(["localhost/probe:sibling"]);
+    let labels: object;
+    let posts = 0;
+    let inspect = true;
+    let checked = false;
+    let pending = false;
+    let reclaim = false;
+    const events = new EventEmitter();
+    const build: RequestListener = async (req, res) => {
+      await text(req);
+      labels = JSON.parse(new URL(req.url ?? "", "http://localhost").searchParams.get("labels") ?? "{}");
+      if (++posts === 1 && checked) {
+        pending = lost;
+        if (lost) {
+          return outcome === "disconnect" ? res.destroy() : res.writeHead(408).end();
+        }
+        events.emit("building");
+        await once(events, "commit");
+      }
+      tags.add(name);
+      return res.end(JSON.stringify({ stream: id }));
+    };
+    await serve(
+      withInfo(async (req, res) => {
+        if (req.method === "POST") {
+          return build(req, res);
+        }
+        if (req.method === "DELETE") {
+          tags.delete(new URL(req.url ?? "", "http://localhost").searchParams.get("images") ?? "");
+          events.emit("deleted");
+          await once(events, "receipt");
+          return res.end("{}");
+        }
+        if (inspect) {
+          inspect = false;
+          events.emit("checking");
+          await once(events, "checked");
+          checked = true;
+          return res.writeHead(404).end();
+        }
+        if (!tags.has(name)) {
+          events.emit(pending ? "building" : "absent");
+          return res.writeHead(404).end();
+        }
+        if (reclaim) {
+          reclaim = false;
+          events.emit("verifying");
+          await once(events, "verify");
+        }
+        res.end(JSON.stringify({ Id: id, RepoTags: [...tags], Labels: labels }));
+      }),
+      async (api) => {
+        const [first, second] = await helperPair(api);
+        const result = first.run(action);
+        try {
+          await once(events, "checking");
+          await expect(second.run(action)).rejects.toThrow("busy");
+          events.emit("checked");
+          await once(events, "building");
+          await expect(second.run(action)).rejects.toThrow("busy");
+          if (lost) {
+            pending = false;
+            tags.add(name);
+            await expect(result).rejects.toThrow(outcome === "disconnect" ? "Unix socket" : "HTTP 408");
+          } else {
+            events.emit("commit");
+            expect(await result).toBe(id);
+          }
+          await expect(second.run(action)).rejects.toThrow("already exists");
+          reclaim = true;
+          first.close();
+          await once(events, "verifying");
+          await expect(second.run(action)).rejects.toThrow("busy");
+          events.emit("verify");
+          await once(events, "deleted");
+          const client = new LibpodImageClient(
+            api,
+            async () => undefined,
+            () => second
+          );
+          await expect(client.pull(ImageName.fromString(name), { force: true })).rejects.toThrow("busy");
+          await expect(second.run(action)).rejects.toThrow("busy");
+          events.emit("receipt");
+          await once(events, "absent");
+          expect(posts).toBe(1);
+          expect([...tags]).toEqual(["localhost/probe:sibling"]);
+        } finally {
+          events.emit("checked");
+          events.emit("commit");
+          events.emit("verify");
+          events.emit("receipt");
+          first.close();
+          second.close();
+          await result.catch(() => undefined);
+        }
+      }
+    );
+  }
+);
+
+it("locks named volumes through attachment and cleanup across helper sessions", { timeout: 10000 }, async () => {
+  const context = await mkdtemp(join(dir, "context-"));
+  await writeFile(join(context, "Dockerfile"), "FROM scratch");
+  const marker = `localhost/probe:${randomUUID()}`;
+  let image: object | undefined;
+  const names = [`a-${randomUUID()}`, `b-${randomUUID()}`];
+  const fresh = `0-${randomUUID()}`;
+  const volumes = new Map<string, object>();
+  const events = new EventEmitter();
+  const id = "c".repeat(64);
+  let container: object | undefined;
+  let implicit = false;
+  let reclaim = false;
+  function remove(kind: string, name: string) {
+    if (kind === "containers") {
+      container = undefined;
+    } else if (container) {
+      return 409;
+    } else {
+      volumes.delete(name);
+    }
+    return 200;
+  }
+  // Images are swept after volumes. This DELETE proves the owner's first
+  // volume sweep finished while the second helper's POST was still held.
+  const imageRequest: RequestListener = async (req, res) => {
+    if (req.method === "POST") {
+      await text(req);
+      const query = new URL(req.url ?? "", "http://localhost").searchParams;
+      image = { Id: id, RepoTags: [marker], Labels: JSON.parse(query.get("labels") ?? "{}") };
+      return res.end(JSON.stringify({ stream: id }));
+    }
+    if (req.method === "DELETE") {
+      image = undefined;
+      events.emit("swept");
+      return res.end("{}");
+    }
+    return image ? res.end(JSON.stringify(image)) : res.writeHead(404).end();
+  };
+  const create: RequestListener = async (req, res) => {
+    if (req.url?.endsWith("containers/create")) {
+      const spec = (await json(req)) as { name: string; labels: object };
+      events.emit("attaching");
+      await once(events, "attach");
+      implicit = [...names, fresh].some((n) => !volumes.has(n));
+      container = { Name: spec.name, Id: id, Config: { Labels: spec.labels } };
+      return res.end(JSON.stringify({ Id: id }));
+    }
+    const spec = (await json(req)) as { Name: string };
+    volumes.set(spec.Name, { ...spec, CreatedAt: "2026-01-01T00:00:00Z" });
+    return res.end(JSON.stringify(volumes.get(spec.Name)));
+  };
+  await serve(
+    withInfo(async (req, res) => {
+      const [, , , kind, name] = req.url?.split("/") ?? [];
+      if (kind === "images" || kind?.startsWith("build?")) {
+        return imageRequest(req, res);
+      }
+      if (req.method === "POST") {
+        return create(req, res);
+      }
+      if (req.method === "DELETE") {
+        return res.writeHead(remove(kind, name)).end("[]");
+      }
+      const info = kind === "containers" ? container : volumes.get(name);
+      if (!info) {
+        events.emit(`absent:${name}`);
+        return res.writeHead(404).end();
+      }
+      if (reclaim && name === names[0]) {
+        reclaim = false;
+        events.emit("verified");
+        await once(events, "remove");
+      }
+      res.end(JSON.stringify(info));
+    }),
+    async (api) => {
+      const [owner, borrower] = await helperPair(api);
+      const claim = (session: Session, name: string) => session.run({ op: "create", kind: "volumes", name, spec: {} });
+      const client = new LibpodContainerClient(api, () => borrower);
+      try {
+        for (const name of names) {
+          await claim(owner, name);
+        }
+        await owner.run({
+          op: "build",
+          kind: "images",
+          name: marker,
+          context,
+          dockerfile: "Dockerfile",
+          deleteOnExit: true,
+        });
+        const result = client.create({
+          Image: "probe",
+          HostConfig: { Binds: [`${names[1]}:/b:rw`, `${names[0]}:/a:ro`, `${fresh}:/c:rw`] },
+        });
+        void result.catch(() => undefined);
+        await once(events, "attaching");
+        owner.close();
+        await once(events, "swept");
+        expect(volumes.get(fresh)).toMatchObject({ Labels: { "org.testcontainers.libpod.owner": expect.any(String) } });
+        reclaim = true;
+        const verifying = once(events, "verified");
+        events.emit("attach");
+        const attached = await result;
+        expect(implicit).toBe(false);
+        await verifying;
+        await expect(
+          client.create({ Image: "probe", HostConfig: { Binds: [`${names[0]}:/x:rw`, `${fresh}:/y:rw`] } })
+        ).rejects.toThrow("busy");
+        expect(await claim(borrower, fresh)).toBe(fresh);
+        const removed = names.map((name) => once(events, `absent:${name}`));
+        events.emit("remove");
+        await client.remove(attached);
+        await Promise.all(removed);
+        expect([...volumes.keys()]).toEqual([fresh]);
+        borrower.close();
+        await once(events, `absent:${fresh}`);
+        expect(volumes.size).toBe(0);
+      } finally {
+        events.emit("attach");
+        events.emit("remove");
+        owner.close();
+        borrower.close();
+      }
+    }
+  );
+});
+
+it("packs nested exclusions and the selected Dockerfile and reclaims only the managed tag", async () => {
+  const context = await mkdtemp(join(dir, "context-"));
+  const unpacked = await mkdtemp(join(dir, "unpacked-"));
+  await mkdir(join(context, "src"));
+  await writeFile(join(context, ".dockerignore"), "src/*\n!src/keep\n");
+  await writeFile(join(context, "src", "keep"), "included");
+  await writeFile(join(context, "src", "secret"), "excluded");
+  await writeFile(join(context, "src", "Containerfile"), "FROM scratch");
+  const id = "a".repeat(64);
+  const name = "localhost/probe:managed";
+  const other = "localhost/probe:other";
+  const tags = new Set([other]);
+  const deletes: string[] = [];
+  let labels: object;
+  await serve(
+    async (req, res) => {
+      const url = new URL(req.url ?? "", "http://localhost");
+      if (req.method === "POST") {
+        await pipeline(req, tar.extract(unpacked));
+        tags.add(name);
+        labels = JSON.parse(url.searchParams.get("labels") ?? "{}");
+        return res.end(JSON.stringify({ stream: id }));
+      }
+      if (req.method === "DELETE") {
+        deletes.push(req.url ?? "");
+        tags.delete(url.searchParams.get("images") ?? "");
+        return res.end('{"Errors":[]}');
+      }
+      if (!tags.has(name)) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify({ Id: id, RepoTags: [...tags], Labels: labels }));
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      const action = {
+        op: "build",
+        kind: "images",
+        name,
+        context,
+        dockerfile: "src/Containerfile",
+        deleteOnExit: true,
+      } as const;
+      expect(await ownership.dispatch(action)).toBe(id);
+      expect((await readdir(join(unpacked, "src"))).sort()).toEqual(["Containerfile", "keep"]);
+      expect(await readFile(join(unpacked, "src/Containerfile"), "utf8")).toBe("FROM scratch");
+      await expect(ownership.dispatch(action)).rejects.toThrow("already exists");
+      await ownership.cleanup();
+      expect(deletes).toEqual(["/v5.4.2/libpod/images/remove?images=localhost%2Fprobe%3Amanaged&noprune=true"]);
+      expect([...tags]).toEqual([other]);
+    }
+  );
+});
+
+it.each(["missing", "wrong label", "wrong tag"])("does not delete an unverifiable build: %s", async (reason) => {
+  const context = await mkdtemp(join(dir, "context-"));
+  await writeFile(join(context, "Dockerfile"), "FROM scratch");
+  const name = "localhost/probe:test";
+  const id = "a".repeat(64);
+  let image: object | undefined;
+  const tags = [reason === "wrong tag" ? "localhost/other:keep" : name];
+  const methods: string[] = [];
+  await serve(
+    async (req, res) => {
+      methods.push(req.method ?? "");
+      if (req.method === "POST") {
+        await text(req);
+        const query = new URL(req.url ?? "", "http://localhost").searchParams;
+        if (reason !== "missing") {
+          image = {
+            Id: id,
+            RepoTags: tags,
+            Labels: reason === "wrong label" ? {} : JSON.parse(query.get("labels") ?? "{}"),
+          };
+        }
+        return res.end(JSON.stringify({ stream: id }));
+      }
+      if (!image) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify(image));
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      const action = {
+        op: "build",
+        kind: "images",
+        name,
+        context,
+        dockerfile: "Dockerfile",
+        deleteOnExit: true,
+      } as const;
+      await expect(ownership.dispatch(action)).rejects.toThrow(
+        reason === "missing" ? "ownership check failed" : "ownership mismatch"
+      );
+      image = undefined;
+      await ownership.cleanup();
+      expect(methods).toEqual(["GET", "POST", "GET", "GET"]);
+    }
+  );
+});
+
+it("drains a failed build after EOF by exact verified tag without pruning other names", async () => {
+  const name = "localhost/probe:test";
+  const id = "a".repeat(64);
+  let info: object | undefined;
+  const deletes: string[] = [];
+  const events = new EventEmitter();
+  await serve(
+    async (req, res) => {
+      if (req.method === "POST") {
+        await text(req);
+        const query = new URL(req.url ?? "", "http://localhost").searchParams;
+        info = { Id: id, RepoTags: [name, "localhost/other:keep"], Labels: JSON.parse(query.get("labels") ?? "{}") };
+        events.emit("posted");
+        await once(events, "finish");
+        return res.end(`${JSON.stringify({ error: "private argument" })}\n${JSON.stringify({ stream: id })}\n`);
+      }
+      if (req.method === "DELETE") {
+        deletes.push(req.url ?? "");
+        info = undefined;
+        return res.end('{"Errors":[]}');
+      }
+      if (!info) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify(info));
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      const context = await mkdtemp(join(dir, "context-"));
+      await writeFile(join(context, "Dockerfile"), "FROM scratch");
+      const action = {
+        op: "build",
+        kind: "images",
+        name,
+        context,
+        dockerfile: "Dockerfile",
+        deleteOnExit: true,
+      } as const;
+      const result = ownership.dispatch(action);
+      await once(events, "posted", { signal: AbortSignal.timeout(3000) });
+      await expect(ownership.dispatch(action)).rejects.toThrow("in progress");
+      const drain = ownership.cleanup();
+      events.emit("finish");
+      await expect(result).rejects.toThrow(/^Podman image build failed or returned an incomplete report$/);
+      await drain;
+      expect(deletes).toEqual(["/v5.4.2/libpod/images/remove?images=localhost%2Fprobe%3Atest&noprune=true"]);
+    }
+  );
+});
+
+it("never registers an existing volume, even if it carries an owner label", async () => {
+  const methods: string[] = [];
+  await serve(
+    (req, res) => {
+      methods.push(req.method ?? "");
+      res.end(JSON.stringify({ Name: "existing", Labels: { "org.testcontainers.libpod.owner": "forged" } }));
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      await ownership.dispatch({ op: "create", kind: "volumes", name: "existing", spec: {} });
+      await ownership.cleanup();
+      expect(methods).toEqual(["GET"]);
+    }
+  );
+});
+
+it("serializes concurrent claims, drains on EOF and never deletes the external volume that won a conflict", async () => {
+  const posts: string[] = [];
+  const deletes: string[] = [];
+  const volumes = new Map<string, object>();
+  await serve(
+    async (req, res) => {
+      if (req.method === "POST") {
+        const spec = (await json(req)) as { Name: string };
+        posts.push(spec.Name);
+        if (spec.Name === "external") {
+          volumes.set(spec.Name, { Name: spec.Name });
+          return res.writeHead(500).end();
+        }
+        volumes.set(spec.Name, { ...spec, CreatedAt: "2026-01-01T00:00:00Z" });
+        return res.end(JSON.stringify(spec));
+      }
+      const name = req.url?.split("/")[4] ?? "";
+      if (req.method === "DELETE") {
+        deletes.push(name);
+        volumes.delete(name);
+        return res.writeHead(204).end();
+      }
+      if (!volumes.has(name)) {
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify(volumes.get(name)));
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      const create = (name: string) => ownership.dispatch({ op: "create", kind: "volumes", name, spec: {} });
+      const pending = Promise.all([create("probe"), create("probe"), create("external")]);
+      const closed = ownership.cleanup();
+      expect(ownership.cleanup()).toBe(closed);
+      await expect(create("late")).rejects.toThrow("closed");
+      expect(await pending).toEqual(["probe", "probe", "external"]);
+      await closed;
+      expect(posts.sort()).toEqual(["external", "probe"]);
+      expect(deletes).toEqual(["probe"]);
+      expect([...volumes.keys()]).toEqual(["external"]);
+    }
+  );
+});
+
+it("recovers a lost create receipt and retries a per-object removal error without force", async () => {
+  const id = "a".repeat(64);
+  const deletes: string[] = [];
+  let info: object | undefined;
+  await serve(
+    async (req, res) => {
+      if (req.method === "POST") {
+        const spec = (await json(req)) as { labels: Record<string, string> };
+        info = { Id: id, Name: "probe", Config: { Labels: spec.labels } };
+        return res.destroy();
+      }
+      if (req.method === "DELETE") {
+        deletes.push(req.url ?? "");
+        if (deletes.length === 1) {
+          return res.end('[{"Err":"busy"}]');
+        }
+        info = undefined;
+        return res.end("[]");
+      }
+      if (info) {
+        res.end(JSON.stringify(info));
+      } else {
+        res.writeHead(404).end();
+      }
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      await expect(ownership.dispatch({ op: "create", kind: "containers", name: "probe", spec: {} })).rejects.toThrow(
+        "Unix socket"
+      );
+      await ownership.cleanup();
+      expect(deletes).toEqual(Array(2).fill(`/v5.4.2/libpod/containers/${id}`));
+    }
+  );
+});

@@ -80,6 +80,9 @@ export class StartedGenericContainer implements StartedTestContainer {
 
   public async commit(options: CommitOptions): Promise<string> {
     const client = await getContainerRuntimeClient();
+    if (client.provider === "podman") {
+      throw new Error("Commit is unsupported with native Podman");
+    }
     const { deleteOnExit = true, changes, ...commitOpts } = options;
     const changeCommands = await this.getContainerCommitChangeCommands({ deleteOnExit, changes, client });
     const imageId = await client.container.commit(this.container, { ...commitOpts, changes: changeCommands });

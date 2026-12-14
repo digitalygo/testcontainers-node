@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { log } from "../../common";
@@ -16,57 +16,92 @@ export abstract class CredentialProvider implements RegistryAuthLocator {
 
   abstract getCredentialProviderName(registry: string, dockerConfig: ContainerRuntimeConfig): string | undefined;
 
-  async getAuthConfig(registry: string, dockerConfig: ContainerRuntimeConfig): Promise<AuthConfig | undefined> {
+  async getAuthConfig(
+    registry: string,
+    dockerConfig: ContainerRuntimeConfig,
+    signal?: AbortSignal
+  ): Promise<AuthConfig | undefined> {
     const credentialProviderName = this.getCredentialProviderName(registry, dockerConfig);
     if (!credentialProviderName) {
       return undefined;
     }
 
     const programName = `docker-credential-${credentialProviderName}`;
-    log.debug(`Executing Docker credential provider "${programName}"`);
-
-    return await this.runCredentialProvider(registry, programName);
+    if (signal?.aborted) {
+      throw new Error("Docker credential provider cancelled");
+    }
+    const response = await this.runCredentialProvider(registry, programName, signal);
+    if (response === undefined) {
+      return undefined;
+    }
+    try {
+      const config = JSON.parse(response) as CredentialProviderGetResponse;
+      return config.Username === "<token>"
+        ? this.parseIdentityTokenConfig(registry, config)
+        : this.parseUsernamePasswordConfig(registry, config);
+    } catch {
+      const message = "Unexpected response from Docker credential provider GET command";
+      log.error(message);
+      throw new Error(message);
+    }
   }
 
-  private runCredentialProvider(registry: string, providerName: string): Promise<AuthConfig | undefined> {
+  private runCredentialProvider(
+    registry: string,
+    providerName: string,
+    signal?: AbortSignal
+  ): Promise<string | undefined> {
     return new Promise((resolve, reject) => {
-      // On Windows a credential helper can be a .cmd script (e.g. docker-credential-gcloud.cmd), which Node only runs
-      // through a shell: https://nodejs.org/api/child_process.html#spawning-bat-and-cmd-files-on-windows
-      // Use the shell only when the helper exists. Through the shell, a missing helper is just a failing cmd, which
-      // would read as "no credentials"; spawning it directly fails with ENOENT, as on other platforms.
-      const sink =
-        process.platform === "win32" && isOnWindowsPath(providerName)
-          ? spawn(`${providerName} get`, { shell: true })
-          : spawn(providerName, ["get"]);
+      const sink = spawnProvider(providerName);
 
-      const chunks: string[] = [];
-      sink.stdout.on("data", (chunk) => chunks.push(chunk));
-
-      sink.on("error", (err) => {
-        log.error(`Error from Docker credential provider: ${err}`);
-        sink.kill("SIGKILL");
-        reject(new Error(`Error from Docker credential provider: ${err}`));
-      });
-
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      let finished = false;
+      const cancel = () => fail("cancelled");
+      const timer = setTimeout(() => fail("timed out"), 30000);
+      const finish = () => {
+        finished = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+      };
+      const fail = (reason: string) => {
+        if (finished) {
+          return;
+        }
+        finish();
+        reject(new Error(`Docker credential provider ${reason}`));
+        if (sink.pid && sink.exitCode === null && sink.signalCode === null) {
+          sink.kill("SIGTERM");
+          sink.unref();
+        }
+        sink.stdin.destroy();
+        sink.stdout.destroy();
+        sink.stderr.destroy();
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      sink.on("error", () => fail("failed"));
+      sink.stdin.on("error", () => fail("failed"));
+      for (const stream of [sink.stdout, sink.stderr]) {
+        stream.on("error", () => fail("failed"));
+        stream.on("data", (chunk: Buffer) => {
+          if (finished) {
+            return;
+          }
+          bytes += chunk.length;
+          if (bytes > 1024 * 1024) {
+            return fail("output too large");
+          }
+          if (stream === sink.stdout) {
+            chunks.push(chunk);
+          }
+        });
+      }
       sink.on("close", (code) => {
-        if (code !== 0) {
-          return resolve(undefined);
+        if (finished) {
+          return;
         }
-
-        const response = chunks.join("");
-        try {
-          const credentialProviderResponse = JSON.parse(response) as CredentialProviderGetResponse;
-
-          const authConfig =
-            credentialProviderResponse.Username === "<token>"
-              ? this.parseIdentityTokenConfig(registry, credentialProviderResponse)
-              : this.parseUsernamePasswordConfig(registry, credentialProviderResponse);
-
-          return resolve(authConfig);
-        } catch (_e) {
-          log.error(`Unexpected response from Docker credential provider GET command: "${response}"`);
-          return reject(new Error("Unexpected response from Docker credential provider GET command"));
-        }
+        finish();
+        resolve(code === 0 ? Buffer.concat(chunks).toString() : undefined);
       });
 
       sink.stdin.write(`${registry}\n`);
@@ -90,6 +125,17 @@ export abstract class CredentialProvider implements RegistryAuthLocator {
       registryAddress: config.ServerURL ?? registry,
       identityToken: config.Secret,
     };
+  }
+}
+
+function spawnProvider(providerName: string): ChildProcessWithoutNullStreams {
+  // Only an existing Windows .cmd helper needs a shell. A missing executable must still report a spawn failure.
+  try {
+    return process.platform === "win32" && isOnWindowsPath(providerName)
+      ? spawn(`${providerName} get`, { shell: true })
+      : spawn(providerName, ["get"]);
+  } catch {
+    throw new Error("Docker credential provider failed");
   }
 }
 

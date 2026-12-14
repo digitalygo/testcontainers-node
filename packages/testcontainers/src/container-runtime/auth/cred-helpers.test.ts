@@ -47,7 +47,7 @@ describe("CredHelpers", () => {
         credHelpers: { "registry.example.com": "tc-missing-helper" },
       };
       await expect(locator.getAuthConfig("registry.example.com", containerRuntimeConfig)).rejects.toThrow(
-        "Error from Docker credential provider: Error: spawn docker-credential-tc-missing-helper ENOENT"
+        "Docker credential provider failed"
       );
     });
 

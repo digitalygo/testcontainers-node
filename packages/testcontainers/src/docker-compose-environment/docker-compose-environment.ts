@@ -107,6 +107,9 @@ export class DockerComposeEnvironment {
     const projectName = this.getProjectName();
     log.info(`Starting DockerCompose environment "${projectName}"...`);
     const client = await getContainerRuntimeClient();
+    if (client.provider === "podman") {
+      throw new Error("Compose is unsupported with native Podman");
+    }
     if (this.autoCleanup) {
       const reaper = await getReaper(client);
       reaper.addComposeProject(projectName);

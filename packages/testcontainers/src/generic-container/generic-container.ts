@@ -6,6 +6,7 @@ import type { Container, ContainerCreateOptions, ContainerInspectInfo, HostConfi
 import { containerLog, hash, log, toNanos } from "../common";
 import { type ContainerRuntimeClient, getContainerRuntimeClient, ImageName } from "../container-runtime";
 import { CONTAINER_STATUSES } from "../container-runtime/clients/container/types";
+import { unsupported } from "../container-runtime/libpod/transport";
 import type { StartedNetwork } from "../network/network";
 // biome-ignore lint/suspicious/noImportCycles: Ryuk and sshd run as GenericContainers; only dereferenced at runtime
 import { PortForwarderInstance, SSHD_IMAGE } from "../port-forwarder/port-forwarder";
@@ -33,6 +34,7 @@ import { createLabels, LABEL_TESTCONTAINERS_CONTAINER_HASH, LABEL_TESTCONTAINERS
 import { mapInspectResult } from "../utils/map-inspect-result";
 import { getContainerPort, getProtocol, hasHostBinding, type PortWithOptionalBinding } from "../utils/port";
 import { type ImagePullPolicy, PullPolicy } from "../utils/pull-policy";
+import { acceptsNativeWait } from "../wait-strategies/native-wait";
 import { selectWaitStrategy } from "../wait-strategies/utils/wait-strategy-selector";
 import { waitForContainer } from "../wait-strategies/wait-for-container";
 import type { WaitStrategy } from "../wait-strategies/wait-strategy";
@@ -91,9 +93,24 @@ export class GenericContainer implements TestContainer {
 
   protected containerStarting?(inspectResult: InspectResult, reused: boolean): Promise<void>;
 
+  private validateNativeOptions(): void {
+    if (this.reuse || !this.autoCleanup || !this.autoRemove || this.isHelperContainer()) {
+      unsupported("Reuse, cleanup opt-out or Docker helpers");
+    }
+    if (this.waitStrategy && !acceptsNativeWait(this.waitStrategy)) {
+      unsupported("Custom Dockerode waits");
+    }
+    if (this.networkAliases.length && !this.networkMode) {
+      unsupported("Aliases without a custom network");
+    }
+  }
+
   public async start(): Promise<StartedTestContainer> {
     const shouldPull = this.pullPolicy.shouldPull();
     const client = await getContainerRuntimeClient();
+    if (client.provider === "podman") {
+      this.validateNativeOptions();
+    }
     if (shouldPull === "never") {
       if (!(await client.image.exists(this.imageName))) {
         throw new Error(`Image "${this.imageName.string}" does not exist locally and pull policy is "never"`);
@@ -109,6 +126,32 @@ export class GenericContainer implements TestContainer {
       await this.beforeContainerCreated();
     }
 
+    await this.configureNetwork(client);
+
+    this.createOpts.Labels = { ...createLabels(), ...this.createOpts.Labels };
+
+    if (process.env.TESTCONTAINERS_REUSE_ENABLE !== "false" && this.reuse) {
+      return this.reuseOrStartContainer(client);
+    }
+
+    if (client.provider !== "podman" && !this.isReaper() && this.autoCleanup) {
+      const reaper = await getReaper(client);
+      this.createOpts.Labels = { ...this.createOpts.Labels, [LABEL_TESTCONTAINERS_SESSION_ID]: reaper.sessionId };
+    }
+
+    return this.startContainer(client);
+  }
+
+  private async configureNetwork(client: ContainerRuntimeClient) {
+    if (client.provider === "podman") {
+      this.hostConfig.NetworkMode = this.networkMode;
+      if (this.networkMode && this.networkAliases.length) {
+        this.createOpts.NetworkingConfig = {
+          EndpointsConfig: { [this.networkMode]: { Aliases: this.networkAliases } },
+        };
+      }
+      return;
+    }
     if (!this.isHelperContainer() && PortForwarderInstance.isRunning()) {
       const portForwarder = await PortForwarderInstance.getInstance();
       this.hostConfig.ExtraHosts = [
@@ -117,19 +160,6 @@ export class GenericContainer implements TestContainer {
       ];
     }
     this.hostConfig.NetworkMode = this.networkAliases.length > 0 ? undefined : this.networkMode;
-
-    this.createOpts.Labels = { ...createLabels(), ...this.createOpts.Labels };
-
-    if (process.env.TESTCONTAINERS_REUSE_ENABLE !== "false" && this.reuse) {
-      return this.reuseOrStartContainer(client);
-    }
-
-    if (!this.isReaper() && this.autoCleanup) {
-      const reaper = await getReaper(client);
-      this.createOpts.Labels = { ...this.createOpts.Labels, [LABEL_TESTCONTAINERS_SESSION_ID]: reaper.sessionId };
-    }
-
-    return this.startContainer(client);
   }
 
   protected async selectWaitStrategy(
@@ -198,7 +228,23 @@ export class GenericContainer implements TestContainer {
   private async startContainer(client: ContainerRuntimeClient): Promise<StartedTestContainer> {
     const container = await client.container.create({ ...this.createOpts, HostConfig: this.hostConfig });
 
-    await this.connectContainerToNetworks(client, container);
+    if (client.provider !== "podman") {
+      await this.connectContainerToNetworks(client, container);
+      return this.startCreatedContainer(client, container);
+    }
+    try {
+      return await this.startCreatedContainer(client, container);
+    } catch (error) {
+      await client.container.stop(container, { timeout: 0 }).catch(() => undefined);
+      await client.container.remove(container, { removeVolumes: false }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async startCreatedContainer(
+    client: ContainerRuntimeClient,
+    container: Container
+  ): Promise<StartedTestContainer> {
     await this.copyToCreatedContainer(client, container);
 
     log.info(`Starting container for image "${this.createOpts.Image}"...`, { containerId: container.id });
