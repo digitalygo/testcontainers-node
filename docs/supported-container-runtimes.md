@@ -28,8 +28,12 @@ export CONTAINER_HOST=unix:///run/user/$(id -u)/podman/podman.sock
 - Starting, inspecting, and stopping containers, dynamic port mapping, `exec()`, `logs()`, copying content into containers, `copyArchiveToContainer()` and `copyArchiveFromContainer()`
 - Restarting a container with a published port using `restart()` with `slirp4netns`. With `pasta`, Podman can fail to rebind the port with `Address already in use`.
 - Bind mounts (host paths and named volumes with `ro` or `rw` mode), custom `Network` creation, and network aliases on custom networks
-- Built-in wait strategies: `Wait.forHttp()`, `Wait.forLogMessage()`, `Wait.forHealthCheck()` with a shell health check, `Wait.forOneShotStartup()`, `Wait.forSuccessfulCommand()`, and `Wait.forListeningPorts()`
+- Built-in wait strategies: `Wait.forHttp()`, `Wait.forLogMessage()`, `Wait.forOneShotStartup()`, `Wait.forSuccessfulCommand()`, and `Wait.forListeningPorts()`
 - `Wait.forAll()` combining `Wait.forListeningPorts()` and `Wait.forLogMessage()`
+
+#### Health checks depend on the host
+
+Live verification of `Wait.forHealthCheck()` was mixed. A shell health check passed on a developer host, but the final isolated host could not run Podman's health check scheduler. Verify that scheduled checks run on your host before relying on this wait strategy.
 
 #### Supported but not verified by the live native fixtures
 

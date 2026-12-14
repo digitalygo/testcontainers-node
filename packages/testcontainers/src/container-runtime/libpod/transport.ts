@@ -98,6 +98,14 @@ async function parseRefusal(
   }
 }
 
+export function parseJson<T>(text: string): T {
+  try {
+    return JSON.parse(text || "null");
+  } catch {
+    throw new Error("Invalid Podman JSON response");
+  }
+}
+
 export class Libpod {
   constructor(readonly socket: string) {}
 
@@ -127,12 +135,7 @@ export class Libpod {
   }
 
   async json<T = unknown>(route: string, options?: Options): Promise<T> {
-    const text = await this.response(route, options);
-    try {
-      return JSON.parse(text || "null");
-    } catch {
-      throw new Error("Invalid Podman JSON response");
-    }
+    return parseJson<T>(await this.response(route, options));
   }
 
   async lookup<T>(route: string): Promise<T | undefined> {

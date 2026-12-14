@@ -1316,7 +1316,18 @@ it.each(["success", "disconnect", "timeout"])(
   }
 );
 
-it("locks the exact network through ambiguous attachment across helpers", { timeout: 10000 }, async () => {
+it.each([
+  [408, "", "HTTP 408"],
+  [201, "{", "Invalid Podman JSON response"],
+  [201, "{}", "Invalid Podman resource ID"],
+  [201, '{"Id":"short"}', "Invalid Podman resource ID"],
+] as const)(
+  "locks the exact network through ambiguous attachment across helpers (%i %s)",
+  { timeout: 10000 },
+  checkAttachment
+);
+
+async function checkAttachment(status: number, response: string, error: string) {
   const name = `probe-${randomUUID()}`;
   const id = "b".repeat(64);
   const events = new EventEmitter();
@@ -1324,7 +1335,8 @@ it("locks the exact network through ambiguous attachment across helpers", { time
   let network: object | undefined;
   let container: object | undefined;
   let spec: { name: string; labels: object; Networks: object };
-  let lookups = 0;
+  const lookups: string[] = [];
+  let posts = 0;
   const networkRequest: RequestListener = async (req, res) => {
     calls.push(`${req.method} ${req.url?.split("/libpod/")[1]}`);
     if (req.method === "POST") {
@@ -1344,24 +1356,30 @@ it("locks the exact network through ambiguous attachment across helpers", { time
         return networkRequest(req, res);
       }
       if (req.method === "POST") {
+        posts++;
         spec = (await json(req)) as typeof spec;
         events.emit("posted");
-        await once(events, "timeout");
-        return res.writeHead(408).end();
+        await once(events, "respond");
+        return res.writeHead(status).end(response);
       }
       if (req.method === "DELETE") {
         container = undefined;
         return res.end("{}");
       }
-      if (++lookups === 2) {
+      lookups.push(req.url ?? "");
+      if (lookups.length === 2) {
+        return res.end(JSON.stringify({ Name: spec.name, Id: "d".repeat(64), Config: { Labels: {} } }));
+      }
+      if (lookups.length === 3) {
         events.emit("checking");
         await once(events, "commit");
         container = { Name: spec.name, Id: "c".repeat(64), Config: { Labels: spec.labels } };
       }
-      if (!container && lookups > 2) {
+      if (!container) {
         events.emit("absent");
+        return res.writeHead(404).end();
       }
-      return container ? res.end(JSON.stringify(container)) : res.writeHead(404).end();
+      return res.end(JSON.stringify(container));
     }),
     async (api) => {
       const [owner, borrower] = await helperPair(api);
@@ -1375,12 +1393,14 @@ it("locks the exact network through ambiguous attachment across helpers", { time
         await once(events, "posted");
         expect(Object.keys(spec.Networks)).toEqual([name]);
         await expect(remove()).rejects.toThrow("busy");
-        events.emit("timeout");
-        await once(events, "checking");
+        events.emit("respond");
+        await Promise.race([once(events, "checking"), result]);
+        expect(lookups).toEqual(Array(3).fill(`/v5.4.2/libpod/containers/${spec.name}/json`));
         await expect(remove()).rejects.toThrow("busy");
         expect(calls).toEqual([]);
         events.emit("commit");
-        await expect(result).rejects.toThrow("HTTP 408");
+        await expect(result).rejects.toThrow(error);
+        expect(posts).toBe(1);
         await expect(remove()).rejects.toThrow("409");
         const attempt = [`GET networks/${id}/json`, `GET networks/${name}/json`, `DELETE networks/${name}`];
         expect(calls).toEqual(attempt);
@@ -1390,14 +1410,14 @@ it("locks the exact network through ambiguous attachment across helpers", { time
         expect(calls).toEqual([...attempt, ...attempt, `GET networks/${id}/json`]);
         expect(network).toBeUndefined();
       } finally {
-        events.emit("timeout");
+        events.emit("respond");
         events.emit("commit");
         owner.close();
         borrower.close();
       }
     }
   );
-});
+}
 
 it("locks named volumes through attachment and cleanup across helper sessions", { timeout: 10000 }, async () => {
   const context = await mkdtemp(join(dir, "context-"));
@@ -1792,13 +1812,13 @@ describe.each(["networks", "volumes"] as const)("managed %s", (kind) => {
     );
   });
 
-  it.each(["lost", "timeout", "generic", "wrong name", "malformed", "bad receipt"])(
+  it.each(["lost", "timeout", "generic", "wrong name", "malformed", "bad receipt", "wrong owner receipt"])(
     "reconciles %s once despite lag, stale and mismatched observations",
     async (failure) => {
       const posts: string[] = [];
       const deletes: string[] = [];
       let info: Record<string, unknown> | undefined;
-      let reads = 0;
+      const inspections: string[] = [];
       const create: RequestListener = async (req, res) => {
         const body = (await json(req)) as Record<string, unknown>;
         posts.push(body[nameKey] as string);
@@ -1815,12 +1835,22 @@ describe.each(["networks", "volumes"] as const)("managed %s", (kind) => {
             return res.writeHead(error.response).end(JSON.stringify(error));
           case "malformed":
             return res.end("{");
+          case "wrong owner receipt":
+            return res.end(
+              JSON.stringify({
+                ...body,
+                [labelsKey]: { ...(body[labelsKey] as object), [owner]: randomUUID() },
+                ...(network
+                  ? { id: "b".repeat(64), created: "2025-01-01T00:00:00Z" }
+                  : { CreatedAt: "2025-01-01T00:00:00Z" }),
+              })
+            );
           default:
             return res.end(JSON.stringify({ [nameKey]: body[nameKey] }));
         }
       };
-      const inspect: RequestListener = (_, res) => {
-        reads++;
+      const inspect: RequestListener = (req, res) => {
+        const reads = inspections.push(req.url ?? "");
         if (reads === 1) {
           return res.writeHead(503).end();
         }
@@ -1846,7 +1876,7 @@ describe.each(["networks", "volumes"] as const)("managed %s", (kind) => {
             return res.writeHead(404).end();
           }
           if (req.method === "DELETE") {
-            deletes.push(`${reads}:${req.url}`);
+            deletes.push(`${inspections.length}:${req.url}`);
             info = undefined;
             return res.end("[]");
           }
@@ -1859,6 +1889,11 @@ describe.each(["networks", "volumes"] as const)("managed %s", (kind) => {
           await expect(pending).rejects.toThrow();
           await (drain ?? ownership.cleanup());
           expect(posts).toHaveLength(1);
+          const byName = `/v5.4.2/libpod/${kind}/${posts[0]}/json`;
+          expect(inspections).toEqual([
+            ...Array(5).fill(byName),
+            ...(network ? [`/v5.4.2/libpod/networks/${id}/json`, byName] : []),
+          ]);
           expect(deletes).toEqual([`${network ? 7 : 5}:/v5.4.2/libpod/${kind}/${posts[0]}`]);
         }
       );

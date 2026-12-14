@@ -5,7 +5,7 @@ import { nativeContext } from "../clients/image/build-context";
 import { type Build, buildImage, buildTag, validateDockerfile } from "./build";
 import { UnresolvedMutation, withNames } from "./name-lock";
 import { localTag, type Pull, pullImage } from "./pull";
-import { type Libpod, LibpodError, LostResponse } from "./transport";
+import { type Libpod, LibpodError, LostResponse, parseJson } from "./transport";
 
 type Kind = "containers" | "networks" | "volumes";
 type Reservation = { kind: Kind | "images"; name: string; token: string; id?: string; created?: string };
@@ -249,10 +249,6 @@ export class Ownership {
       // Keep uncertain creates reserved for reconciliation by name on EOF.
       throw error;
     }
-    if (kind === "networks" && receipt?.id) {
-      entry.id = resourceId(receipt.id);
-    }
-    entry.created = kind === "networks" ? receipt?.created : receipt?.CreatedAt;
     this.pin(entry, receipt);
     if (!entry.id || !(await this.verify(entry))) {
       throw new Error("Podman create ownership check failed");
@@ -268,9 +264,18 @@ export class Ownership {
     const body = { ...spec, name, labels: { ...labels, [owner]: entry.token } };
     this.reservations.add(entry);
     try {
-      const post = () => this.api.json<Inspection>(`${kind}/create`, { method: "POST", body });
-      const receipt = shared ? await this.mutate(entry, "create", post) : await post();
-      entry.id = resourceId(receipt.Id ?? "");
+      const post = async () => {
+        const text = await this.api.response(`${kind}/create`, { method: "POST", body });
+        try {
+          return resourceId(parseJson<Inspection>(text)?.Id ?? "");
+        } catch (error) {
+          if (shared) {
+            throw new LostResponse((error as Error).message, { cause: error });
+          }
+          throw error;
+        }
+      };
+      entry.id = shared ? await this.mutate(entry, "create", post) : await post();
     } catch (error) {
       if (error instanceof LibpodError && error.status === 409) {
         this.reservations.delete(entry);
@@ -314,7 +319,8 @@ export class Ownership {
     ) {
       throw new Error("Podman ownership mismatch");
     }
-    entry.id = kind === "volumes" ? name : resourceId(actual);
+    const verifiedId = kind === "volumes" ? name : resourceId(actual);
+    entry.id = verifiedId;
     entry.created = created;
   }
 
