@@ -24,26 +24,51 @@ export CONTAINER_HOST=unix:///run/user/$(id -u)/podman/podman.sock
 #### Public operations verified on rootless Podman 5.4.2
 
 - Pulling public images and reusing the local image cache
-- Building images with `GenericContainer.fromDockerfile()` (requires an explicit `localhost/<name>:<tag>` tag, a relative Dockerfile path inside the build context, and a tag that does not already exist)
-- Starting, inspecting, and stopping containers, dynamic port mapping, `exec()`, `logs()`, copying content into containers, and reading archives from containers
+- Building images with `GenericContainer.fromDockerfile()` (requires an explicit `localhost/<name>:<tag>` tag, a relative Dockerfile path inside the build context, and a tag that does not already exist). Use `.build(tag, { deleteOnExit: false })` to keep the image after the session ends.
+- Starting, inspecting, and stopping containers, dynamic port mapping, `exec()`, `logs()`, copying content into containers, `copyArchiveToContainer()` and `copyArchiveFromContainer()`
+- Restarting a container with a published port using `restart()` with `slirp4netns`. With `pasta`, Podman can fail to rebind the port with `Address already in use`.
 - Bind mounts (host paths and named volumes with `ro` or `rw` mode), custom `Network` creation, and network aliases on custom networks
-- Built-in wait strategies: `Wait.forHttp()`, `Wait.forLogMessage()`, `Wait.forHealthCheck()` with a shell health check, `Wait.forOneShotStartup()`, and `Wait.forSuccessfulCommand()`
+- Built-in wait strategies: `Wait.forHttp()`, `Wait.forLogMessage()`, `Wait.forHealthCheck()` with a shell health check, `Wait.forOneShotStartup()`, `Wait.forSuccessfulCommand()`, and `Wait.forListeningPorts()`
+- `Wait.forAll()` combining `Wait.forListeningPorts()` and `Wait.forLogMessage()`
 
 #### Supported but not verified by the live native fixtures
 
-- Pulling images from registries that require credentials, restarting containers, and uploading existing archives
-- `Wait.forListeningPorts()` and `Wait.forAll()` combinations of supported built-in strategies
+- Pulling and building images with private registry credentials
+- Other `Wait.forAll()` combinations of supported built-in strategies
+
+#### Share a managed volume
+
+With native Podman, start a `Volume` and pass the same handle to each container. Mounts default to `rw`. The SDK chooses the network and volume names and cleans up the volume when the session ends. No volume is added unless you request one. The managed volume API is unavailable in Docker mode.
+
+```typescript
+import { GenericContainer, Network, Volume } from "testcontainers";
+
+const network = await new Network().start();
+const volume = await new Volume().start();
+const writer = await new GenericContainer("alpine:3.14")
+  .withNetwork(network)
+  .withVolumeMount(volume, "/data")
+  .withCommand(["sleep", "infinity"])
+  .start();
+const reader = await new GenericContainer("alpine:3.14")
+  .withNetwork(network)
+  .withVolumeMount(volume, "/data", "ro")
+  .withCommand(["sleep", "infinity"])
+  .start();
+```
+
+Use `withNetworkMode(name)` to join an existing network. `new Network(customUuid).start()` requests a fresh network and fails if the name already exists. Named sources passed to `withBindMounts()` remain yours, even if Podman creates the volume on first use.
 
 #### Cleanup and limitations
 
-- **Automatic session cleanup**: containers, networks, volumes, and built images (unless `deleteOnExit` is `false`) created by the session are cleaned up automatically on session end or process exit without Ryuk.
+- **Automatic session cleanup**: the SDK cleans up its containers, newly created networks, managed volumes, and built images (unless `deleteOnExit` is `false`) at session end or process exit without Ryuk.
 - **Non-forced shared resources**: pre-existing volumes and shared networks or volumes still in use by other containers are not force-removed.
-- **Concurrent sessions**: use unique build tags. Native Node.js sessions with the same effective UID must share a reservation directory private to that UID, even when they use different socket paths. A competing build or named-volume attachment can fail with `Podman name busy`. Other clients and administrators must not rebind tags or replace volumes during these operations.
+- **Concurrent sessions**: use unique build tags. Native Node.js sessions with the same effective UID must share a reservation directory private to that UID, even when they use different socket paths. A competing build or named-volume attachment can fail with `Podman name busy`. Other clients and administrators must not rebind tags or replace networks or volumes during these operations. Cleanup assumes nobody deliberately recreates a resource with copied names and labels.
 - **Bounded retries**: cleanup retries for a bounded window (around 30 seconds) and does not protect against long daemon or socket outages. If the helper itself dies or cannot determine whether a mutation completed, the name can stay reserved. Use a new name rather than removing a reservation while an operation may still be running.
 
 #### Unsupported options and operations
 
-- `DockerComposeEnvironment` (Compose)
+- `DockerComposeEnvironment` (Compose): native mode rejects `up()` rather than falling back to Docker. Use Docker mode for Compose project startup, service discovery and teardown.
 - `commit()` on started containers
 - Container reuse (`withReuse()`), cleanup opt-out, and `TestContainers.exposeHostPorts()`
 - BuildKit (`version: "2"`) and `platform` selection on image builds, image pulls, or containers

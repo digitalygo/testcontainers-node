@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { LABEL_TESTCONTAINERS_SESSION_ID } from "../../utils/labels";
 import { nativeContext } from "../clients/image/build-context";
 import { type Build, buildImage, buildTag, validateDockerfile } from "./build";
 import { UnresolvedMutation, withNames } from "./name-lock";
@@ -18,6 +19,7 @@ type Inspection = {
   Labels?: Labels;
   labels?: Labels;
   CreatedAt?: string;
+  created?: string;
   RepoTags?: string[];
   State?: { Running: boolean };
 };
@@ -25,9 +27,11 @@ type Inspection = {
 export type Action =
   | Build
   | Pull
+  | { op: "allocate"; kind: "networks" | "volumes"; name: string; labels?: Labels }
   | {
       op: "create";
-      kind: Kind;
+      kind: "containers" | "networks";
+      managedVolumes?: string[];
       name: string;
       spec: Record<string, unknown> & { volumes?: { Name: string }[] };
       labels?: Labels;
@@ -44,7 +48,7 @@ export function resourceName(value: string): string {
 }
 
 export function resourceId(value: string): string {
-  if (!/^[0-9a-f]{64}$/.test(value)) {
+  if (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value)) {
     throw new Error("Invalid Podman resource ID");
   }
   return value;
@@ -55,10 +59,21 @@ function matchesName({ kind, name }: Pick<Reservation, "kind" | "name">, info: I
     const tags = info.RepoTags;
     return Array.isArray(tags) && tags.every((tag) => typeof tag === "string") && tags.includes(name);
   }
-  return (info.Name ?? info.name) === name;
+  return (kind === "networks" ? info.name : info.Name) === name;
+}
+
+function resourceLabels(kind: Reservation["kind"], info: Inspection): Labels | undefined {
+  if (kind === "networks") {
+    return info?.labels;
+  }
+  if (kind === "volumes") {
+    return info?.Labels;
+  }
+  return info?.Config?.Labels ?? info?.labels ?? info?.Labels;
 }
 
 export class Ownership {
+  private readonly session = randomUUID();
   private readonly reservations = new Set<Reservation>();
   private readonly pending = new Map<string, Promise<string>>();
   private drain?: Promise<void>;
@@ -72,7 +87,7 @@ export class Ownership {
     const key =
       action.op === "build" || action.op === "pull"
         ? `images/${action.op === "build" ? buildTag(action.name) : action.name}`
-        : `${action.kind}/${action.op === "create" ? resourceName(action.name) : resourceId(action.id)}`;
+        : `${action.kind}/${"name" in action ? resourceName(action.name) : resourceId(action.id)}`;
     if (action.op === "build" && this.pending.has(key)) {
       throw new Error("Podman image build already in progress");
     }
@@ -99,35 +114,38 @@ export class Ownership {
     if (action.op === "build") {
       return withNames([`images/${action.name}`], () => this.build(action));
     }
+    if (action.op === "allocate" || (action.op === "create" && action.kind === "networks")) {
+      return withNames([`${action.kind}/${action.name}`], () => this.allocate(action));
+    }
     if (action.op === "create") {
-      if (action.kind === "volumes") {
-        return withNames([`volumes/${action.name}`], () => this.create(action));
+      const names = [...new Set((action.spec.volumes ?? []).map(({ Name }) => resourceName(Name)))];
+      const locks = names.map((name) => `volumes/${name}`);
+      for (const network of Object.keys(action.spec.Networks ?? {})) {
+        locks.push(`networks/${resourceName(network)}`);
       }
-      const volumes = action.kind === "containers" ? (action.spec.volumes ?? []) : [];
-      const names = [...new Set(volumes.map(({ Name }) => resourceName(Name)))].sort();
-      return withNames(
-        names.map((name) => `volumes/${name}`),
-        async () => {
-          for (const name of names) {
-            await this.create({ op: "create", kind: "volumes", name, spec: {} });
-          }
-          return this.create(action);
+      return withNames(locks.sort(), async () => {
+        for (const name of names) {
+          await this.checkVolume(name, action.managedVolumes?.includes(name));
         }
-      );
-    }
-    const entry = [...this.reservations].find(({ kind, id }) => kind === action.kind && id === action.id);
-    if (!entry || !(await this.verify(entry))) {
-      throw new Error("Podman ownership check failed");
-    }
-    if (action.op === "remove") {
-      await this.remove(entry);
-    } else {
-      await this.api.json(`containers/${entry.id}/${action.op}`, {
-        method: "POST",
-        query: { timeout: action.timeout },
+        return this.createContainer(action, locks.length > 0);
       });
     }
-    return action.id;
+    const entry = [...this.reservations].find(({ kind, id }) => kind === action.kind && id === action.id);
+    const locks = entry?.kind === "networks" ? [`networks/${entry.name}`] : [];
+    return withNames(locks, async () => {
+      if (!entry || !(await this.verify(entry))) {
+        throw new Error("Podman ownership check failed");
+      }
+      if (action.op === "remove") {
+        await this.remove(entry);
+      } else {
+        await this.api.json(`containers/${entry.id}/${action.op}`, {
+          method: "POST",
+          query: { timeout: action.timeout },
+        });
+      }
+      return action.id;
+    });
   }
 
   private async pull(action: Pull): Promise<string> {
@@ -181,92 +199,123 @@ export class Ownership {
     return entry.id;
   }
 
-  private async volume(name: string): Promise<Inspection | undefined> {
+  private async checkVolume(name: string, managed = false): Promise<void> {
+    if (managed) {
+      const volume = [...this.reservations].find((item) => item.kind === "volumes" && item.id === name);
+      if (!volume || !(await this.verify(volume))) {
+        throw new Error("Unowned Podman volume");
+      }
+      return;
+    }
     const existing = await this.api.lookup<Inspection>(`volumes/${name}/json`);
     if (existing !== undefined && existing?.Name !== name) {
       throw new Error("Unexpected Podman volume name");
     }
-    return existing;
   }
 
-  private async resolveConflict(entry: Reservation, error: unknown): Promise<string> {
-    if (error instanceof LibpodError && error.status === 409) {
-      this.reservations.delete(entry);
+  private async occupied(action: Extract<Action, { op: "allocate" | "create" }>): Promise<boolean> {
+    const existing = await this.api.lookup<Inspection>(`${action.kind}/${action.name}/json`);
+    if (existing === undefined) {
+      return false;
     }
-    // Libpod 5.4.2 reports NewVolume name collisions as HTTP 500, not 409.
-    if (entry.kind === "volumes" && error instanceof LibpodError && [409, 500].includes(error.status)) {
-      const existing = await this.volume(entry.name);
-      if (existing && existing.Labels?.[owner] !== entry.token) {
-        this.reservations.delete(entry);
-        return entry.name;
-      }
+    if (action.op !== "allocate" || !existing || !matchesName(action, existing)) {
+      throw new Error("Podman resource already exists or cannot be verified");
     }
-    throw error;
+    return true;
   }
 
-  private async create({ kind, name, spec, labels }: Extract<Action, { op: "create" }>): Promise<string> {
-    if (kind === "volumes" && (await this.volume(name))) {
-      return name;
+  private async allocate(action: Extract<Action, { op: "allocate" | "create" }>): Promise<string> {
+    const { kind, name } = action;
+    if (await this.occupied(action)) {
+      return "";
     }
     const entry: Reservation = { kind, name, token: randomUUID() };
-    const metadata = { ...labels, [owner]: entry.token };
+    const labels = { ...action.labels, [owner]: entry.token, [LABEL_TESTCONTAINERS_SESSION_ID]: this.session };
     const body =
       kind === "volumes"
-        ? { Name: name, Labels: metadata, IgnoreIfExists: false }
-        : { ...spec, name, labels: metadata };
+        ? { Name: name, Labels: labels, IgnoreIfExists: false }
+        : { name, driver: "bridge", dns_enabled: true, labels };
     this.reservations.add(entry);
     let receipt: Inspection;
     try {
-      const post = () => this.api.json<Inspection>(`${kind}/create`, { method: "POST", body });
-      receipt = kind === "containers" && spec.volumes?.length ? await this.mutate(entry, "create", post) : await post();
+      receipt = await this.api.json<Inspection>(`${kind}/create`, { method: "POST", body, resourceName: name });
     } catch (error) {
-      return this.resolveConflict(entry, error);
+      if (error instanceof LibpodError && error.refusal === "exists") {
+        this.reservations.delete(entry);
+        if (action.op === "allocate") {
+          return "";
+        }
+      }
+      // Keep uncertain creates reserved for reconciliation by name on EOF.
+      throw error;
     }
-    this.recordReceipt(entry, receipt);
-    if (!(await this.verify(entry)) || !entry.id) {
+    if (kind === "networks" && receipt?.id) {
+      entry.id = resourceId(receipt.id);
+    }
+    entry.created = kind === "networks" ? receipt?.created : receipt?.CreatedAt;
+    this.pin(entry, receipt);
+    if (!entry.id || !(await this.verify(entry))) {
       throw new Error("Podman create ownership check failed");
     }
     return entry.id;
   }
 
-  private recordReceipt(entry: Reservation, receipt: Inspection) {
-    if (entry.kind === "containers") {
+  private async createContainer(
+    { kind, name, spec, labels }: Extract<Action, { op: "create" }>,
+    shared: boolean
+  ): Promise<string> {
+    const entry: Reservation = { kind, name, token: randomUUID() };
+    const body = { ...spec, name, labels: { ...labels, [owner]: entry.token } };
+    this.reservations.add(entry);
+    try {
+      const post = () => this.api.json<Inspection>(`${kind}/create`, { method: "POST", body });
+      const receipt = shared ? await this.mutate(entry, "create", post) : await post();
       entry.id = resourceId(receipt.Id ?? "");
-    } else if ((receipt.Name ?? receipt.name) !== entry.name) {
-      throw new Error("Unexpected Podman create receipt");
+    } catch (error) {
+      if (error instanceof LibpodError && error.status === 409) {
+        this.reservations.delete(entry);
+      }
+      throw error;
     }
-    if (entry.kind === "networks" && receipt.id) {
-      entry.id = resourceId(receipt.id);
+    if (!(await this.verify(entry))) {
+      throw new Error("Podman create ownership check failed");
     }
-    if (entry.kind === "volumes") {
-      entry.created = receipt.CreatedAt;
-    }
+    return entry.id;
   }
 
   private async verify(
     entry: Reservation,
     key = entry.kind === "images" ? entry.name : (entry.id ?? entry.name)
   ): Promise<Inspection | undefined> {
-    const { kind, id, name, token } = entry;
+    const { kind } = entry;
     const info = await this.api.lookup<Inspection>(`${kind}/${key}/json`);
     if (info === undefined) {
       return undefined;
     }
-    const labels = info.Config?.Labels ?? info.labels ?? info.Labels;
-    const actual = kind === "volumes" ? info.Name : (info.Id ?? info.id);
+    this.pin(entry, info);
+    return info;
+  }
+
+  private pin(entry: Reservation, info: Inspection): void {
+    const { kind, id, name, token } = entry;
+    const shared = kind === "volumes" || kind === "networks";
+    const labels = resourceLabels(kind, info);
+    const actual = kind === "volumes" ? info?.Name : kind === "networks" ? info?.id : (info?.Id ?? info?.id);
+    const created = kind === "networks" ? info?.created : info?.CreatedAt;
     if (
+      !info ||
       !matchesName(entry, info) ||
       labels?.[owner] !== token ||
+      (shared && labels[LABEL_TESTCONTAINERS_SESSION_ID] !== this.session) ||
       !actual ||
       (id && actual !== id) ||
-      (kind === "volumes" && (!info.CreatedAt || !Number.isFinite(Date.parse(info.CreatedAt)))) ||
-      (entry.created && entry.created !== info.CreatedAt)
+      (shared && (typeof created !== "string" || !Number.isFinite(Date.parse(created)))) ||
+      (entry.created && entry.created !== created)
     ) {
       throw new Error("Podman ownership mismatch");
     }
     entry.id = kind === "volumes" ? name : resourceId(actual);
-    entry.created = info.CreatedAt;
-    return info;
+    entry.created = created;
   }
 
   private async mutate<T>(entry: Reservation, operation: "create" | "remove", request: () => Promise<T>): Promise<T> {
@@ -284,7 +333,7 @@ export class Ownership {
       if (
         !(
           error instanceof LostResponse ||
-          (error instanceof LibpodError && (error.status === 408 || error.status >= 500))
+          (error instanceof LibpodError && !error.refusal && (error.status === 408 || error.status >= 500))
         )
       ) {
         throw error;
@@ -317,11 +366,11 @@ export class Ownership {
             method: "DELETE",
             query: { images: entry.name, noprune: true },
           })
-        : this.api.json<Report | Report[]>(`${entry.kind}/${target}`, { method: "DELETE" });
-    const reports =
-      entry.kind === "images" || entry.kind === "volumes"
-        ? await this.mutate(entry, "remove", request)
-        : await request();
+        : this.api.json<Report | Report[]>(`${entry.kind}/${target}`, {
+            method: "DELETE",
+            resourceName: entry.kind === "networks" ? entry.name : undefined,
+          });
+    const reports = entry.kind !== "containers" ? await this.mutate(entry, "remove", request) : await request();
     if ([reports].flat().some((report) => report?.Err || report?.Error || report?.error || report?.Errors?.length)) {
       throw new Error("Podman failed to remove resource");
     }
@@ -335,7 +384,7 @@ export class Ownership {
     const recovered = !entry.id;
     const info = await this.verify(entry);
     if (!info) {
-      if (entry.id) {
+      if (entry.id && entry.kind !== "volumes" && entry.kind !== "networks") {
         this.reservations.delete(entry);
       }
       return;
@@ -365,7 +414,7 @@ export class Ownership {
         const entries = [...this.reservations].filter((entry) => entry.kind === kind);
         await Promise.allSettled(
           entries.map((entry) =>
-            kind === "volumes" || kind === "images"
+            kind !== "containers"
               ? withNames([`${kind}/${entry.name}`], () => this.reclaim(entry))
               : this.reclaim(entry)
           )

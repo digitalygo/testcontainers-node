@@ -2,8 +2,8 @@ const assert = require("node:assert/strict");
 const { execFile, fork } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { once } = require("node:events");
-const { mkdir, mkdtemp, rm, writeFile } = require("node:fs/promises");
-const { request } = require("node:http");
+const { mkdir, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
+const { createServer, request } = require("node:http");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { text } = require("node:stream/consumers");
@@ -12,28 +12,38 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { promisify } = require("node:util");
 const { listen } = require("./recorder.cjs");
 
-const socketPath = `${process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.geteuid?.()}`}/podman/podman.sock`;
+const socketPath = process.env.CONTAINER_HOST === undefined
+  ? `${process.env.XDG_RUNTIME_DIR ?? `/run/user/${process.geteuid?.()}`}/podman/podman.sock`
+  : require("../../build/container-runtime/libpod/transport.js").socketPath();
 const image = "docker.io/cristianrgreco/testcontainer:1.1.14";
 const probe = () => `tc-node-${randomUUID()}`;
 const owner = "org.testcontainers.libpod.owner";
+const ownerToken = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const externalOwner = "tc.node.external";
 
-async function native(path, method = "GET", body, socket = socketPath) {
+async function native(path, method = "GET", body, socket = socketPath, timeout = 5000) {
   const req = request({
     socketPath: socket,
     path: `/v5.4.2/libpod/${path}`,
     method,
     agent: false,
     headers: { "content-type": "application/json" },
-    signal: AbortSignal.timeout(5000),
+    signal: AbortSignal.timeout(timeout),
   });
   req.end(JSON.stringify(body));
   const [res] = await once(req, "response");
   const data = await text(res);
   if (res.statusCode === 404) return null;
-  assert.ok(res.statusCode < 300, `${method} ${path}: ${res.statusCode}`);
-  return data ? JSON.parse(data) : true;
+  if (res.statusCode >= 300) {
+    throw Object.assign(new Error(`${method} ${path}: ${res.statusCode}`), { statusCode: res.statusCode });
+  }
+  const result = data ? JSON.parse(data) : true;
+  assert.notEqual(result, null, `${method} ${path}: unexpected null response`);
+  return result;
 }
+
+const dataVolumes = new Map();
+const generated = /^tc-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
 
 function resources(name) {
   return [
@@ -44,7 +54,7 @@ function resources(name) {
     `containers/${name}-peer`,
     `containers/${name}-web`,
     `networks/${name}-net`,
-    `volumes/${name}-data`,
+    ...(dataVolumes.has(name) ? [`volumes/${dataVolumes.get(name)}`] : []),
   ];
 }
 
@@ -60,14 +70,23 @@ async function waitRemoved(...names) {
   return waitAbsent(names.flatMap(resources));
 }
 
-async function waitAbsent(paths) {
-  const deadline = Date.now() + 35000;
-  for (;;) {
-    const results = await Promise.all(paths.map(inspect));
-    const remaining = paths.filter((_, i) => results[i] !== null);
-    if (!remaining.length) break;
-    assert.ok(Date.now() < deadline, `SDK cleanup overdue, left untouched: ${remaining.join(", ")}`);
-    await delay(150);
+async function waitAbsent(paths, socket = socketPath, clock = { now: Date.now, delay }) {
+  const deadline = clock.now() + 35000;
+  let remaining = paths;
+  while (remaining.length) {
+    const budget = deadline - clock.now();
+    assert.ok(budget > 0, `SDK cleanup overdue, left untouched: ${remaining.join(", ")}`);
+    const results = await Promise.all(paths.map(async (path) => {
+      try {
+        const info = await native(`${path}/json`, "GET", undefined, socket, Math.min(5000, budget));
+        return info === null ? null : path;
+      } catch (error) {
+        if (!(error.statusCode >= 500 && error.statusCode < 600)) throw error;
+        return error.message;
+      }
+    }));
+    remaining = results.filter((result) => result !== null);
+    if (remaining.length) await clock.delay(Math.min(150, Math.max(0, deadline - clock.now())));
   }
   console.log(`Absent: ${paths.join(", ")}`);
 }
@@ -83,13 +102,17 @@ async function checkLive({ name, web, peer, network, job }, receipts) {
     assert.equal(info.Id, id);
     assert.equal(info.State.Running, true);
     assert.equal(info.Config.Labels["tc.node.probe"], name);
+    const volume = info.Mounts.find(mount => mount.Destination === "/data").Name;
+    assert.match(volume, generated);
+    if (!dataVolumes.has(name)) dataVolumes.set(name, volume);
+    assert.equal(volume, dataVolumes.get(name));
   }
   await checkShared(name, network, receipts);
 }
 
 async function checkShared(name, network, receipts) {
   const net = `networks/${name}-net`;
-  const data = `volumes/${name}-data`;
+  const data = `volumes/${dataVolumes.get(name)}`;
   verify(net, receipts.get(net), await inspect(net));
   assert.equal(receipts.get(net).id, network);
   verify(data, receipts.get(data), await inspect(data));
@@ -99,7 +122,7 @@ function verify(path, receipt, current, expectedToken) {
   const [kind, name] = path.split("/");
   const label = expectedToken ? externalOwner : owner;
   const token = expectedToken ?? (receipt?.labels ?? receipt?.Labels)?.[label];
-  const valid = typeof token === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(token);
+  const valid = typeof token === "string" && ownerToken.test(token);
   const matches = kind === "networks"
     ? /^[a-f0-9]{64}$/.test(receipt?.id) && [receipt, current].every((info) =>
         info?.name === name && info.id === receipt.id && info.labels?.[label] === token)
@@ -111,17 +134,17 @@ function verify(path, receipt, current, expectedToken) {
 async function cleanupExternal({ path, receipt, token }, api = native) {
   const current = await api(`${path}/json`);
   if (current === null) return;
-  assert.ok(token && path.startsWith("volumes/"), `Unverified fixture identity: ${path}`);
+  assert.ok(token && /^(volumes|networks)\//.test(path), `Unverified fixture identity: ${path}`);
   verify(path, receipt, current, token);
   await api(path, "DELETE");
-  assert.ok((await api(`${path}/json`)) === null, `External volume still present: ${path}`);
+  assert.ok((await api(`${path}/json`)) === null, `External resource still present: ${path}`);
 }
 
 async function start(dir, name, sibling, children, receipts) {
   const input = join(dir, name);
   await mkdir(input);
   await writeFile(join(input, "token"), name);
-  const child = fork(join(__dirname, "consumer.cjs"), [name, image, input, sibling ?? ""], {
+  const child = fork(join(__dirname, "consumer.cjs"), [name, image, input, sibling ?? "", "", dataVolumes.get(sibling) ?? ""], {
     execArgv: [],
     stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: { HOME: dir, XDG_RUNTIME_DIR: dir, TESTCONTAINERS_PROVIDER: "podman", CONTAINER_HOST: `unix://${dir}/api` },
@@ -170,17 +193,12 @@ async function exercise(dir, live, victim, external, children, recorder) {
   const guest = await inspect(`containers/${victim}-guest`);
   assert.equal(guest.State.Running, true);
   assert.ok(guest.Mounts.some((mount) => mount.Name === `${live}-external`));
-  assert.ok(guest.Mounts.some((mount) => mount.Name === `${live}-data`));
+  assert.ok(guest.Mounts.some((mount) => mount.Name === dataVolumes.get(live)));
   assert.ok(guest.NetworkSettings.Networks[`${live}-net`]);
-  const { holder } = await message(sibling.child, { hold: victim });
-  assert.equal(crash.child.pid, crash.ready.pid);
-  assert.equal(crash.child.connected, true);
-  assert.equal(crash.child.signalCode, null);
-  assert.equal(crash.child.exitCode, null);
-  assert.equal(crash.child.kill("SIGKILL"), true);
-  assert.deepEqual(await boundedExit(crash.exit), [null, "SIGKILL"]);
+  const { holder } = await message(sibling.child, { hold: victim, volume: dataVolumes.get(victim) });
+  await killVictim(crash);
   const deadline = Date.now() + 20000;
-  while (![ `networks/${victim}-net`, `volumes/${victim}-data` ].every((path) => recorder.refusals.has(path))) {
+  while (![ `networks/${victim}-net`, `volumes/${dataVolumes.get(victim)}` ].every((path) => recorder.refusals.has(path))) {
     assert.ok(Date.now() < deadline, "Expected both in-use DELETE refusals");
     await delay(100);
   }
@@ -188,7 +206,7 @@ async function exercise(dir, live, victim, external, children, recorder) {
   assert.equal(held.Id, holder);
   assert.equal(held.State.Running, true);
   assert.ok(held.NetworkSettings.Networks[`${victim}-net`]);
-  assert.ok(held.Mounts.some((mount) => mount.Name === `${victim}-data`));
+  assert.ok(held.Mounts.some((mount) => mount.Name === dataVolumes.get(victim)));
   await checkShared(victim, crash.ready.network, receipts);
   assert.deepEqual(await message(sibling.child, "release"), { released: true });
   console.log("Live sibling retained network and volume through both DELETE refusals");
@@ -227,6 +245,124 @@ async function exercise(dir, live, victim, external, children, recorder) {
   assert.ok(!routes.includes("REJECTED"));
 }
 
+async function killVictim({child, ready, exit}) {
+  assert.equal(child.pid, ready.pid);
+  assert.equal(child.connected, true);
+  assert.equal(child.signalCode, null);
+  assert.equal(child.exitCode, null);
+  assert.equal(child.kill("SIGKILL"), true);
+  assert.deepEqual(await boundedExit(exit), [null, "SIGKILL"]);
+}
+
+async function checkAnonymous({id, network}, receipts) {
+  assert.match(id, /^[0-9a-f]{64}$/);
+  assert.match(network, /^[0-9a-f]{64}$/);
+  const web = await inspect(`containers/${id}`);
+  assert.equal(web.Id, id);
+  assert.equal(web.State.Running, true);
+  const net = await inspect(`networks/${network}`);
+  assert.equal(net.id, network);
+  assert.ok(web.NetworkSettings.Networks[net.name]);
+  const name = web.Mounts.find(mount => mount.Destination === "/data").Name;
+  assert.match(net.name, generated);
+  assert.match(name, generated);
+  const paths = [`containers/${id}`, `networks/${net.name}`, `volumes/${name}`];
+  const data = await inspect(paths[2]);
+  verify(paths[1], receipts.get(paths[1]), net);
+  verify(paths[2], receipts.get(paths[2]), data);
+  assert.equal(net.created, receipts.get(paths[1]).created);
+  const label = "org.testcontainers.session-id";
+  assert.ok(net.labels[label] && data.Labels[label] === net.labels[label]);
+  assert.ok(net.labels[owner] !== data.Labels[owner]);
+  return { paths, session: net.labels[label], names: [net.name, name] };
+}
+
+function stopChildren(children) {
+  return Array.from(children, ([child, exit]) => async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    await boundedExit(exit);
+  });
+}
+
+async function cleanup(t, steps) {
+  let failure;
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      t.diagnostic(`Cleanup failed: ${error.message}`);
+      failure ??= error;
+    }
+  }
+  if (failure) throw failure;
+}
+
+test("parallel identical public programs allocate independent ULIDs and drain after SIGKILL", {
+  skip: process.env.TESTCONTAINERS_LIBPOD_LIVE !== "1",
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "tc-pair-"));
+  const recorder = await listen(join(dir, "api"), socketPath);
+  const children = new Map();
+  const controls = [];
+  const paths = [];
+  const start = async () => {
+    const child = fork(join(__dirname, "anonymous.cjs"), [image], {
+      execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"],
+      env: { HOME: dir, XDG_RUNTIME_DIR: dir, TESTCONTAINERS_PROVIDER: "podman", CONTAINER_HOST: `unix://${dir}/api` },
+    });
+    const exit = once(child, "exit");
+    children.set(child, exit);
+    const [ready] = await Promise.race([once(child, "message", {signal: AbortSignal.timeout(150000)}), exit.then(() => assert.fail("Consumer exited early"))]);
+    if (ready.error) throw new Error(ready.error);
+    assert.equal(ready.pid, child.pid);
+    const identity = await checkAnonymous(ready, recorder.receipts);
+    paths.push(...identity.paths);
+    return {child, exit, ready, ...identity};
+  };
+  try {
+    const info = await native("info");
+    assert.equal(info.host.security.rootless, true);
+    assert.equal(info.version.Version, "5.4.2");
+    for (const kind of ["networks", "volumes"]) {
+      const name = probe();
+      const path = `${kind}/${name}`;
+      const token = randomUUID();
+      const labels = { [externalOwner]: token };
+      assert.equal(await inspect(path), null);
+      const receipt = await native(`${kind}/create`, "POST", kind === "networks" ? {name,labels} : {Name:name,Labels:labels,IgnoreIfExists:false});
+      controls.push({path,receipt,token});
+      verify(path, receipt, await inspect(path), token);
+    }
+    const [victim, sibling] = await Promise.all([start(), start()]);
+    assert.notEqual(victim.child.pid, sibling.child.pid);
+    assert.notEqual(victim.ready.id, sibling.ready.id);
+    assert.notEqual(victim.ready.network, sibling.ready.network);
+    assert.ok(victim.session !== sibling.session);
+    assert.equal(new Set([...victim.names, ...sibling.names]).size, 4);
+    assert.equal(recorder.receipts.size, 4);
+    console.log("Victim:", victim.paths, "Sibling:", sibling.paths);
+    await killVictim(victim);
+    await waitAbsent(victim.paths);
+    assert.deepEqual((await checkAnonymous(sibling.ready, recorder.receipts)).paths, sibling.paths);
+    for (const {path,receipt,token} of controls) verify(path, receipt, await inspect(path), token);
+    console.log("SIGKILL victim absent, sibling and external network and volume intact");
+    sibling.child.send("stop");
+    assert.deepEqual(await boundedExit(sibling.exit), [0, null]);
+    await waitAbsent(sibling.paths);
+    assert.ok(recorder.routes.every(route => /^\w+ \/v5\.4\.2\/libpod\//.test(route)));
+    for (const path of paths) assert.ok(recorder.routes.includes(`DELETE /v5.4.2/libpod/${path}`));
+    console.log("Parallel native routes:", recorder.routes.join("\n"));
+  } finally {
+    t.after(() => cleanup(t, [
+      ...stopChildren(children),
+      () => waitAbsent([...new Set([...paths, ...recorder.receipts.keys()])]),
+      ...controls.map((control) => () => cleanupExternal(control)),
+      () => recorder.close(),
+      () => rm(dir, { recursive: true, force: true }),
+    ]));
+  }
+});
+
 test("fixture readback refuses missing receipts and replaced identities without exposing ownership tokens", () => {
   const name = probe();
   const token = randomUUID();
@@ -245,6 +381,35 @@ test("fixture readback refuses missing receipts and replaced identities without 
       assert.throws(() => verify(path, receipt, { ...receipt, ...change }), { message: `Unverified fixture identity: ${path}` });
     }
   }
+});
+
+test("cleanup requires a confirmed 404 after an inconclusive inspect", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "tc-node-"));
+  const socket = join(dir, "api");
+  const path = `containers/${probe()}`;
+  const calls = [];
+  const statuses = [500, 404, 403, 503, 500, 500, 404];
+  let now = 0;
+  const clock = { now: () => now, delay: () => { now += 17500; } };
+  const server = createServer((req, res) => {
+    calls.push(`${req.method} ${req.url}`);
+    res.writeHead(statuses.shift() ?? 400).end("private response body");
+  });
+  server.listen(socket);
+  await once(server, "listening");
+  t.after(async () => {
+    await promisify(server.close.bind(server))();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await waitAbsent([path], socket, clock);
+  assert.deepEqual(calls, Array(2).fill(`GET /v5.4.2/libpod/${path}/json`));
+  await assert.rejects(waitAbsent([path], socket, clock), { message: `GET ${path}/json: 403` });
+  await assert.rejects(waitAbsent([path], socket, clock), {
+    message: `SDK cleanup overdue, left untouched: GET ${path}/json: 500`,
+  });
+  assert.deepEqual(statuses, [500, 404]);
+  await assert.rejects(native(`${path}/json`, "GET", undefined, socket), { message: `GET ${path}/json: 500` });
+  assert.deepEqual(statuses, [404]);
 });
 
 test("external cleanup never deletes a name without its exact creation receipt", async () => {
@@ -373,8 +538,84 @@ test("public fromDockerfile builds a filtered context without replacing an exist
   console.log(`Build readback absent: ${tag}`, recorder.routes);
 });
 
-for (const strategy of ["command", "health"]) {
-  test(`public CommonJS consumer waits for ${strategy} through Libpod`, {
+function verifyRetained(name, receipt, current) {
+  const tag = `localhost/${name}:retained`;
+  assert.ok(
+    /^[0-9a-f]{64}$/.test(receipt?.id) && current?.Id === receipt.id &&
+    current.RepoTags?.length === 1 && current.RepoTags[0] === tag &&
+    current.Labels?.["tc.node.build"] === name && current.Labels[owner] === receipt.token &&
+    typeof receipt.token === "string" && ownerToken.test(receipt.token),
+    `Unverified retained image: ${tag}`
+  );
+  return tag;
+}
+
+test("retained build cleanup requires the exact ID, sole tag, build label and owner", () => {
+  const name = probe();
+  const receipt = { id: "a".repeat(64), token: randomUUID() };
+  const tag = `localhost/${name}:retained`;
+  const current = { Id: receipt.id, RepoTags: [tag], Labels: { [owner]: receipt.token, "tc.node.build": name } };
+  assert.equal(verifyRetained(name, receipt, current), tag);
+  for (const change of [{ Id: "b".repeat(64) }, { RepoTags: [tag, "another"] }, { RepoTags: ["another"] },
+    { Labels: { ...current.Labels, [owner]: randomUUID() } }, { Labels: { [owner]: receipt.token } }]) {
+    assert.throws(() => verifyRetained(name, receipt, { ...current, ...change }), /Unverified retained image/);
+  }
+});
+
+test("public fromDockerfile retains deleteOnExit false after helper exit", {
+  skip: process.env.TESTCONTAINERS_LIBPOD_LIVE !== "1",
+}, async (t) => {
+  const info = await native("info");
+  assert.equal(info.host.security.rootless, true);
+  assert.equal(info.version.Version, "5.4.2");
+  const name = probe();
+  const path = `images/localhost/${name}:retained`;
+  assert.ok(await absent([path]), "Retained build tag already exists");
+  const dir = await mkdtemp(join(tmpdir(), "tc-retain-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const context = join(dir, "context");
+  await mkdir(context);
+  await writeFile(join(context, "Dockerfile"), `FROM ${image}\nLABEL tc.node.build=${name}\n`);
+  const socket = join(dir, "api");
+  const recorder = await listen(socket, socketPath);
+  t.after(() => recorder.close());
+  await promisify(execFile)(process.execPath, [join(__dirname, "consumer.cjs"), name, image, context, "", "retain"], {
+    timeout: 180000,
+    env: { HOME: dir, XDG_RUNTIME_DIR: dir, TESTCONTAINERS_PROVIDER: "podman", CONTAINER_HOST: `unix://${socket}` },
+  });
+  const receipt = JSON.parse(await readFile(join(context, "receipt"), "utf8"));
+  try {
+    assert.match(receipt.helper, /^[1-9]\d*$/);
+    const deadline = Date.now() + 35000;
+    while (await readFile(`/proc/${receipt.helper}/stat`, "utf8").catch((err) => {
+      if (err.code !== "ENOENT") throw err;
+    })) {
+      assert.ok(Date.now() < deadline, "Cleanup helper did not exit");
+      await delay(100);
+    }
+    verifyRetained(name, receipt, await inspect(path));
+    assert.ok(recorder.routes.includes("POST /v5.4.2/libpod/build"));
+    assert.ok(recorder.routes.every(route => !route.startsWith("DELETE ") && route !== "REJECTED"));
+    console.log(`Retained after helper exit: ${path}`, recorder.routes);
+  } finally {
+    const tag = verifyRetained(name, receipt, await inspect(path));
+    const query = new URLSearchParams({ images: tag, noprune: "true" });
+    const report = await native(`images/remove?${query}`, "DELETE", undefined, socket);
+    assert.ok(report && !report.Errors?.length && !report.Err && !report.Error);
+    assert.ok(await absent([path]), `Retained tag still present: ${tag}`);
+    console.log(`Verified tag removed, noprune=true: ${tag}`);
+  }
+});
+
+const operations = {
+  ports: ["POST exec"],
+  all: ["POST exec", "GET logs"],
+  restart: ["POST restart"],
+  archive: ["PUT archive", "POST exec"],
+};
+
+for (const strategy of ["command", "health", ...Object.keys(operations)]) {
+  test(`public CommonJS consumer ${operations[strategy] ? "exercises" : "waits for"} ${strategy} through Libpod`, {
     skip: process.env.TESTCONTAINERS_LIBPOD_LIVE !== "1",
   }, async (t) => {
     const name = probe();
@@ -388,11 +629,28 @@ for (const strategy of ["command", "health"]) {
     assert.equal(info.version.Version, "5.4.2");
     assert.ok(await absent([path]));
     try {
-      await promisify(execFile)(process.execPath, [join(__dirname, "consumer.cjs"), name, image, "", "", strategy], {
+      const input = join(dir, "input");
+      if (strategy === "archive") {
+        await mkdir(input);
+        await writeFile(join(input, "token"), name);
+      }
+      const { stdout } = await promisify(execFile)(process.execPath, [join(__dirname, "consumer.cjs"), name, image, input, "", strategy], {
         timeout: 150000,
         env: { HOME: dir, XDG_RUNTIME_DIR: dir, TESTCONTAINERS_PROVIDER: "podman", CONTAINER_HOST: `unix://${dir}/api` },
       });
+      if (operations[strategy]) {
+        const id = stdout.trim();
+        assert.match(id, /^[0-9a-f]{64}$/);
+        const resource = `/v5.4.2/libpod/containers/${id}`;
+        for (const route of operations[strategy]) {
+          const [method, operation] = route.split(" ");
+          assert.ok(recorder.routes.includes(`${method} ${resource}/${operation}`), `Missing ${route}`);
+        }
+        assert.ok(recorder.routes.includes(`DELETE ${resource}`));
+        assert.ok(await absent([`containers/${id}`]), `Container still present: ${id}`);
+      }
     } finally {
+      console.log(`${strategy} native routes:`, recorder.routes.join("\n"));
       await waitAbsent([path]);
     }
     assert.ok(recorder.routes.includes("POST /v5.4.2/libpod/containers/create"));
@@ -408,7 +666,6 @@ test("public CommonJS consumer uses rootless Libpod and survives a sibling crash
   const external = { path: `volumes/${live}-external`, token: randomUUID() };
   const paths = [...resources(live), ...resources(victim), external.path];
   const dir = await mkdtemp(join(tmpdir(), "tc-node-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const recorder = await listen(join(dir, "api"), socketPath);
   try {
     const info = await native("info", "GET", undefined, join(dir, "api"));
@@ -417,25 +674,22 @@ test("public CommonJS consumer uses rootless Libpod and survives a sibling crash
     console.log(`Proxy preflight: ${recorder.routes.pop()}, rootless=true, version=${info.version.Version}`);
     assert.ok(await absent(paths));
   } catch (error) {
-    await recorder.close();
+    t.after(() => cleanup(t, [() => recorder.close(), () => rm(dir, { recursive: true, force: true })]));
     throw error;
   }
   const children = new Map();
-  try {
-    await exercise(dir, live, victim, external, children, recorder);
-  } finally {
-    for (const [child, exit] of children) {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-      await boundedExit(exit).catch(() => t.diagnostic("Child exit not confirmed"));
-    }
-    try {
-      await waitRemoved(victim, live);
-    } finally {
-      await recorder.close();
-      console.log("SDK routes:", recorder.routes.join("\n"));
-      await cleanupExternal(external);
-    }
-    assert.ok(await absent(paths));
-    console.log("Readback: all fixture names absent");
-  }
+  t.after(() => cleanup(t, [
+    ...stopChildren(children),
+    () => waitRemoved(victim, live),
+    () => waitAbsent([...recorder.receipts.keys()]),
+    () => recorder.close(),
+    () => console.log("SDK routes:", recorder.routes.join("\n")),
+    () => cleanupExternal(external),
+    async () => {
+      assert.ok(await absent(paths));
+      console.log("Readback: all fixture names absent");
+    },
+    () => rm(dir, { recursive: true, force: true }),
+  ]));
+  await exercise(dir, live, victim, external, children, recorder);
 });

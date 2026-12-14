@@ -6,6 +6,7 @@ import { toSeconds } from "../../common/time";
 import type { CopyToContainerOptions } from "../../types";
 import type { ContainerClient } from "../clients/container/container-client";
 import type { ExecOptions } from "../clients/container/types";
+import { allocate } from "./allocation";
 import { resourceId, resourceName } from "./ownership";
 import type { Session } from "./session";
 import { exec, logs } from "./streams";
@@ -72,7 +73,11 @@ export class LibpodContainerClient implements ContainerClient {
     return { name, volumes, mounts };
   }
 
-  async create(opts: ContainerCreateOptions): Promise<Container> {
+  async createVolume(): Promise<string> {
+    return (await allocate("volumes", (action) => this.session().run(action))).name;
+  }
+
+  async create(opts: ContainerCreateOptions, managedVolumes?: string[]): Promise<Container> {
     const { name, volumes, mounts } = this.mounts(opts);
     const host = opts.HostConfig ?? {};
     const portmappings = Object.entries<{ HostPort: string }[]>(host.PortBindings ?? {}).flatMap(([key, bindings]) => {
@@ -113,7 +118,14 @@ export class LibpodContainerClient implements ContainerClient {
       netns: network ? { nsmode: custom ? "bridge" : network } : undefined,
       Networks: custom ? { [resourceName(network)]: { aliases } } : undefined,
     };
-    const id = await this.session().run({ op: "create", kind: "containers", name, spec, labels: opts.Labels });
+    const id = await this.session().run({
+      op: "create",
+      kind: "containers",
+      name,
+      spec,
+      managedVolumes,
+      labels: opts.Labels,
+    });
     const container = Object.freeze(this.getById(id));
     this.owned.add(container);
     return container;

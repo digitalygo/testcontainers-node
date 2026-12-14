@@ -34,6 +34,7 @@ import { createLabels, LABEL_TESTCONTAINERS_CONTAINER_HASH, LABEL_TESTCONTAINERS
 import { mapInspectResult } from "../utils/map-inspect-result";
 import { getContainerPort, getProtocol, hasHostBinding, type PortWithOptionalBinding } from "../utils/port";
 import { type ImagePullPolicy, PullPolicy } from "../utils/pull-policy";
+import { type StartedVolume, volumeName } from "../volume/volume";
 import { acceptsNativeWait } from "../wait-strategies/native-wait";
 import { selectWaitStrategy } from "../wait-strategies/utils/wait-strategy-selector";
 import { waitForContainer } from "../wait-strategies/wait-for-container";
@@ -45,6 +46,12 @@ import { inspectContainerUntilPortsExposed } from "./inspect-container-util-port
 import { StartedGenericContainer } from "./started-generic-container";
 
 const reusableContainerCreationLock = new AsyncLock();
+
+function binds(bindMounts: BindMount[]): string[] {
+  return bindMounts
+    .map((bindMount) => ({ mode: "rw", ...bindMount }))
+    .map(({ source, target, mode }) => `${source}:${target}:${mode}`);
+}
 
 export class GenericContainer implements TestContainer {
   public static fromDockerfile(context: string, dockerfileName = "Dockerfile"): GenericContainerBuilder {
@@ -63,6 +70,7 @@ export class GenericContainer implements TestContainer {
   protected autoCleanup = true;
   protected autoRemove = true;
   protected networkMode?: string;
+  private readonly volumeMounts: BindMount[] = [];
   protected networkAliases: string[] = [];
   protected pullPolicy: ImagePullPolicy = PullPolicy.defaultPolicy();
   protected logConsumer?: (stream: Readable) => unknown;
@@ -108,6 +116,9 @@ export class GenericContainer implements TestContainer {
   public async start(): Promise<StartedTestContainer> {
     const shouldPull = this.pullPolicy.shouldPull();
     const client = await getContainerRuntimeClient();
+    if (this.volumeMounts.length && client.provider !== "podman") {
+      throw new Error("Managed volumes require native Podman");
+    }
     if (client.provider === "podman") {
       this.validateNativeOptions();
     }
@@ -226,7 +237,16 @@ export class GenericContainer implements TestContainer {
   }
 
   private async startContainer(client: ContainerRuntimeClient): Promise<StartedTestContainer> {
-    const container = await client.container.create({ ...this.createOpts, HostConfig: this.hostConfig });
+    const opts = { ...this.createOpts, HostConfig: this.hostConfig };
+    if (this.volumeMounts.length) {
+      opts.HostConfig = { ...this.hostConfig, Binds: [...(this.hostConfig.Binds ?? []), ...binds(this.volumeMounts)] };
+    }
+    const container = this.volumeMounts.length
+      ? await client.container.create(
+          opts,
+          this.volumeMounts.map((mount) => mount.source)
+        )
+      : await client.container.create(opts);
 
     if (client.provider !== "podman") {
       await this.connectContainerToNetworks(client, container);
@@ -498,10 +518,13 @@ export class GenericContainer implements TestContainer {
     return Object.hasOwn(this.createOpts.ExposedPorts ?? {}, `${containerPort}/${protocol}`);
   }
 
+  public withVolumeMount(volume: StartedVolume, target: string, mode: "ro" | "rw" = "rw"): this {
+    this.volumeMounts.push({ source: volumeName(volume), target, mode });
+    return this;
+  }
+
   public withBindMounts(bindMounts: BindMount[]): this {
-    this.hostConfig.Binds = bindMounts
-      .map((bindMount) => ({ mode: "rw", ...bindMount }))
-      .map(({ source, target, mode }) => `${source}:${target}:${mode}`);
+    this.hostConfig.Binds = binds(bindMounts);
     return this;
   }
 

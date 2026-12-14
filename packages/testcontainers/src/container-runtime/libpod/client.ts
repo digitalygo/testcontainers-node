@@ -1,5 +1,6 @@
 import type { Network } from "dockerode";
 import type { ContainerRuntimeClient } from "../clients/client";
+import { allocate } from "./allocation";
 import { LibpodContainerClient } from "./container";
 import { LibpodImageClient } from "./image";
 import { resourceId } from "./ownership";
@@ -13,6 +14,11 @@ export async function podmanClient(): Promise<ContainerRuntimeClient> {
   let helper: Session | undefined;
   const session = () => (helper ??= new Session(api.socket));
   const compose = () => unsupported("Compose");
+  const owned = (id: string) => {
+    const network = Object.freeze({ id: resourceId(id) }) as Network;
+    networks.add(network);
+    return network;
+  };
   return {
     provider: "podman",
     info: {
@@ -37,6 +43,10 @@ export async function podmanClient(): Promise<ContainerRuntimeClient> {
     image: new LibpodImageClient(api, undefined, session),
     network: {
       getById: (id) => ({ id: resourceId(id) }) as Network,
+      async createManaged(labels) {
+        const { id, name } = await allocate("networks", (action) => session().run(action), labels);
+        return { network: owned(id), name };
+      },
       async create(opts) {
         const id = await session().run({
           op: "create",
@@ -45,9 +55,7 @@ export async function podmanClient(): Promise<ContainerRuntimeClient> {
           spec: { driver: "bridge", dns_enabled: true },
           labels: opts.Labels,
         });
-        const network = Object.freeze(this.getById(id));
-        networks.add(network);
-        return network;
+        return owned(id);
       },
       async remove(network) {
         if (!networks.has(network)) {

@@ -32,7 +32,8 @@ export class LostResponse extends Error {}
 export class LibpodError extends Error {
   constructor(
     public readonly status: number,
-    operation: string
+    operation: string,
+    public readonly refusal?: "exists" | "attached"
   ) {
     super(`Podman ${operation} failed: HTTP ${status}`);
   }
@@ -42,6 +43,7 @@ type Options = {
   method?: "POST" | "PUT" | "DELETE";
   query?: Record<string, string | number | boolean | undefined>;
   body?: object;
+  resourceName?: string;
   registryAuth?: string;
   upgrade?: boolean;
   timeout?: number;
@@ -59,6 +61,41 @@ async function collect(stream: Readable): Promise<string> {
     chunks.push(chunk);
   }
   return Buffer.concat(chunks).toString();
+}
+
+async function parseRefusal(
+  response: Readable,
+  route: string,
+  status: number,
+  name: string
+): Promise<LibpodError["refusal"]> {
+  const network = route === "networks/create" && status === 409;
+  const removing = route === `networks/${name}` && status === 500;
+  if (!network && !removing && !(route === "volumes/create" && status === 500)) {
+    return;
+  }
+  try {
+    const error = JSON.parse(await collect(response));
+    if (error.response !== status) {
+      return;
+    }
+    if (removing) {
+      if (
+        error.cause === "network is being used" &&
+        error.message?.startsWith(`"${name}" has associated containers with it.`)
+      ) {
+        return "attached";
+      }
+      return;
+    }
+    const cause = network ? "network already exists" : "volume already exists";
+    const message = network ? `network name ${name} already used` : `volume with name ${name} already exists`;
+    if (error.cause === cause && error.message === `${message}: ${cause}`) {
+      return "exists";
+    }
+  } catch {
+    return;
+  }
 }
 
 export class Libpod {
@@ -140,11 +177,14 @@ export class Libpod {
         const reason = signal.aborted ? "cancelled or timed out" : (error.code ?? "request failed");
         reject(new Error(`Podman ${operation} Unix socket ${reason}`));
       });
-      req.on("response", (res) => {
+      req.on("response", async (res) => {
         const status = res.statusCode ?? 0;
         if (upgrade || !((status >= 200 && status < 300) || (status === 304 && route.endsWith("/stop")))) {
+          const reason = options.resourceName
+            ? await parseRefusal(res, route, status, options.resourceName)
+            : undefined;
           res.destroy();
-          reject(new LibpodError(status, operation));
+          reject(new LibpodError(status, operation, reason));
         } else {
           resolve(res);
         }

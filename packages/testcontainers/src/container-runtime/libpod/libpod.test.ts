@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import tar from "tar-fs";
 import type { InspectResult } from "../../index";
 import { ImageName } from "../image-name";
+import { allocate } from "./allocation";
 import { podmanClient } from "./client";
 import { LibpodContainerClient } from "./container";
 import { LibpodImageClient } from "./image";
@@ -36,7 +37,7 @@ async function serve(handler: RequestListener, test: (api: Libpod, server: Serve
 
 let dir: string;
 beforeAll(async () => {
-  dir = await mkdtemp(join(__dirname, ".tc-helper-"));
+  dir = join(await mkdtemp(join(__dirname, ".tc-helper-")), "container-runtime");
   const tsc = join(dirname(require.resolve("typescript/package.json")), "bin/tsc");
   await promisify(execFile)(
     process.execPath,
@@ -50,7 +51,7 @@ beforeAll(async () => {
       "es2023",
       "--esModuleInterop",
       "--outDir",
-      dir,
+      dirname(dir),
       join(__dirname, "helper.ts"),
     ],
     { timeout: 10000 }
@@ -58,7 +59,7 @@ beforeAll(async () => {
 }, 15000);
 afterAll(async () => {
   if (dir) {
-    await rm(dir, { recursive: true, force: true });
+    await rm(dirname(dir), { recursive: true, force: true });
   }
 });
 
@@ -342,7 +343,9 @@ it("verifies a network by ID and exact name and respects attached containers", a
     async (req, res) => {
       calls.push(`${req.method} ${req.url?.split("/libpod/")[1]}`);
       if (req.method === "POST") {
-        network = { id, ...((await json(req)) as object) };
+        network = { id, created: new Date().toISOString(), ...((await json(req)) as object) };
+      } else if (!network) {
+        return res.writeHead(404).end();
       } else if (req.method === "DELETE") {
         return res.writeHead(409).end();
       } else if (replaced && req.url?.endsWith("/probe/json")) {
@@ -501,7 +504,10 @@ describe("native public adapter", { concurrent: false }, () => {
   const id = "a".repeat(64);
   const networkId = "b".repeat(64);
 
-  async function withProvider(handler: RequestListener, test: (lib: typeof import("../../index")) => Promise<void>) {
+  async function withProvider(
+    handler: RequestListener,
+    test: (lib: typeof import("../../index"), close: () => void) => Promise<void>
+  ) {
     await serve(handler, async (api) => {
       vi.stubEnv("TESTCONTAINERS_PROVIDER", "podman");
       vi.stubEnv("CONTAINER_HOST", `unix://${api.socket}`);
@@ -518,16 +524,25 @@ describe("native public adapter", { concurrent: false }, () => {
           }
         },
       }));
-      try {
-        await test(await import("../../index.js"));
-      } finally {
-        vi.doUnmock("./session");
+      const close = () => {
         for (const session of sessions) {
           session.close();
         }
+      };
+      try {
+        await test(await import("../../index.js"), close);
+      } finally {
+        vi.doUnmock("./session");
+        close();
       }
     });
   }
+
+  it("rejects managed volumes without native mode before contacting Docker", async () => {
+    vi.stubEnv("TESTCONTAINERS_PROVIDER", undefined);
+    const { Volume } = await import("../../index.js");
+    await expect(new Volume().start()).rejects.toThrow("require native Podman");
+  });
 
   function serverInfo(rootless = true) {
     return JSON.stringify({ version: { Version: "5.4.2", APIVersion: "5.4.2" }, host: { security: { rootless } } });
@@ -715,7 +730,7 @@ describe("native public adapter", { concurrent: false }, () => {
           case `images/${image}/exists`:
             return inspectImage(req, res);
           case "networks/create":
-            network = { id: networkId, ...((await json(req)) as object) };
+            network = { id: networkId, created: new Date().toISOString(), ...((await json(req)) as object) };
             return res.end(JSON.stringify(network));
           default:
             return route.startsWith("networks/") ? handleNetwork(req, res) : handle(req, res);
@@ -728,7 +743,10 @@ describe("native public adapter", { concurrent: false }, () => {
         expect(build?.get("nocache")).toBe("true");
         const net = await new Network().start();
         expect(net.getId()).toBe(networkId);
+        expect(net.getName()).toMatch(/^tc-[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
         expect(network).toMatchObject({ name: net.getName(), driver: "bridge", dns_enabled: true });
+        await expect(new Network({ nextUuid: () => net.getName() }).start()).rejects.toThrow("already exists");
+        expect(deletes).toEqual([]);
         const started = await container.withName("probe").withNetwork(net).withNetworkAliases("web").start();
         expect(state.spec).toMatchObject({ image, Networks: { [net.getName()]: { aliases: ["web"] } } });
         expect(state.running).toBe(true);
@@ -743,6 +761,77 @@ describe("native public adapter", { concurrent: false }, () => {
         await expect(net.stop()).rejects.toThrow("Unowned");
         expect(state.running).toBe(false);
         expect(deletes).toEqual([`containers/${id}`, `networks/${net.getName()}`]);
+      }
+    );
+  });
+
+  it("combines opaque managed mounts with caller names and rejects missing or changed bindings", async () => {
+    const { handle, state } = containerRoutes();
+    const events = new EventEmitter();
+    const deletes: string[] = [];
+    const created = new Date().toISOString();
+    let volume: { Name: string; CreatedAt: string } | undefined;
+    let missing = false;
+    const volumes: RequestListener = async (req, res) => {
+      if (req.method === "POST") {
+        volume = { ...((await json(req)) as { Name: string }), CreatedAt: created };
+      } else if (req.method === "DELETE") {
+        deletes.push(req.url ?? "");
+        volume = undefined;
+        return res.writeHead(204).end();
+      } else if (req.url?.endsWith("/caller/json")) {
+        return res.end(JSON.stringify({ Name: "caller" }));
+      }
+      if (missing || !volume) {
+        events.emit("absent");
+        return res.writeHead(404).end();
+      }
+      res.end(JSON.stringify(volume));
+    };
+    await withProvider(
+      withInfo((req, res) => {
+        if (req.url?.includes("/volumes/")) {
+          return volumes(req, res);
+        }
+        if (req.url?.endsWith("/exists")) {
+          return res.writeHead(204).end();
+        }
+        return handle(req, res);
+      }),
+      async ({ Volume, GenericContainer }, close) => {
+        const data = await new Volume().start();
+        const name = volume?.Name;
+        expect(name).toMatch(/^tc-[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+        expect(() => new GenericContainer(image).withVolumeMount({} as typeof data, "/data")).toThrow(
+          "Invalid managed volume"
+        );
+        const builder = new GenericContainer(image)
+          .withVolumeMount(data, "/data")
+          .withBindMounts([{ source: "caller", target: "/caller" }])
+          .withVolumeMount(data, "/read", "ro");
+        missing = true;
+        await expect(builder.start()).rejects.toThrow("Unowned Podman volume");
+        missing = false;
+        if (!volume) {
+          throw new Error("Missing volume receipt");
+        }
+        volume.CreatedAt = "2025-01-01T00:00:00Z";
+        await expect(builder.start()).rejects.toThrow("ownership mismatch");
+        expect(state.spec).toBeUndefined();
+        volume.CreatedAt = created;
+        const web = await builder.start();
+        expect(state.spec).toMatchObject({
+          volumes: [
+            { Name: "caller", Dest: "/caller", Options: ["rw"] },
+            { Name: name, Dest: "/data", Options: ["rw"] },
+            { Name: name, Dest: "/read", Options: ["ro"] },
+          ],
+        });
+        await web.stop();
+        const absent = once(events, "absent");
+        close();
+        await absent;
+        expect(deletes).toEqual([`/v5.4.2/libpod/volumes/${name}`]);
       }
     );
   });
@@ -837,7 +926,7 @@ it("reports failed log requests and truncated frames instead of a clean EOF", as
   );
 });
 
-it.each([undefined, "2026-01-02T00:00:00Z"])(
+it.each([undefined, "invalid", "2026-01-02T00:00:00Z"])(
   "requires the pinned volume creation time on inspect (%s)",
   async (created) => {
     let volume: object | undefined;
@@ -845,7 +934,7 @@ it.each([undefined, "2026-01-02T00:00:00Z"])(
       async (req, res) => {
         if (req.method === "POST") {
           volume = { ...((await json(req)) as object), CreatedAt: created };
-          return res.end(JSON.stringify({ Name: "probe", CreatedAt: "2026-01-01T00:00:00Z" }));
+          return res.end(JSON.stringify({ ...volume, CreatedAt: "2026-01-01T00:00:00Z" }));
         }
         if (!volume) {
           return res.writeHead(404).end();
@@ -854,7 +943,7 @@ it.each([undefined, "2026-01-02T00:00:00Z"])(
       },
       async (api) => {
         const ownership = new Ownership(api);
-        await expect(ownership.dispatch({ op: "create", kind: "volumes", name: "probe", spec: {} })).rejects.toThrow(
+        await expect(ownership.dispatch({ op: "allocate", kind: "volumes", name: "probe" })).rejects.toThrow(
           "ownership mismatch"
         );
       }
@@ -1227,6 +1316,89 @@ it.each(["success", "disconnect", "timeout"])(
   }
 );
 
+it("locks the exact network through ambiguous attachment across helpers", { timeout: 10000 }, async () => {
+  const name = `probe-${randomUUID()}`;
+  const id = "b".repeat(64);
+  const events = new EventEmitter();
+  const calls: string[] = [];
+  let network: object | undefined;
+  let container: object | undefined;
+  let spec: { name: string; labels: object; Networks: object };
+  let lookups = 0;
+  const networkRequest: RequestListener = async (req, res) => {
+    calls.push(`${req.method} ${req.url?.split("/libpod/")[1]}`);
+    if (req.method === "POST") {
+      network = { id, created: new Date().toISOString(), ...((await json(req)) as object) };
+    } else if (req.method === "DELETE") {
+      if (container) {
+        return res.writeHead(409).end();
+      }
+      network = undefined;
+      return res.end("[]");
+    }
+    return network ? res.end(JSON.stringify(network)) : res.writeHead(404).end();
+  };
+  await serve(
+    withInfo(async (req, res) => {
+      if (req.url?.includes("/libpod/networks/")) {
+        return networkRequest(req, res);
+      }
+      if (req.method === "POST") {
+        spec = (await json(req)) as typeof spec;
+        events.emit("posted");
+        await once(events, "timeout");
+        return res.writeHead(408).end();
+      }
+      if (req.method === "DELETE") {
+        container = undefined;
+        return res.end("{}");
+      }
+      if (++lookups === 2) {
+        events.emit("checking");
+        await once(events, "commit");
+        container = { Name: spec.name, Id: "c".repeat(64), Config: { Labels: spec.labels } };
+      }
+      if (!container && lookups > 2) {
+        events.emit("absent");
+      }
+      return container ? res.end(JSON.stringify(container)) : res.writeHead(404).end();
+    }),
+    async (api) => {
+      const [owner, borrower] = await helperPair(api);
+      const client = new LibpodContainerClient(api, () => borrower);
+      const remove = () => owner.run({ op: "remove", kind: "networks", id });
+      try {
+        await owner.run({ op: "create", kind: "networks", name, spec: {} });
+        calls.length = 0;
+        const result = client.create({ Image: "probe", HostConfig: { NetworkMode: name } });
+        void result.catch(() => undefined);
+        await once(events, "posted");
+        expect(Object.keys(spec.Networks)).toEqual([name]);
+        await expect(remove()).rejects.toThrow("busy");
+        events.emit("timeout");
+        await once(events, "checking");
+        await expect(remove()).rejects.toThrow("busy");
+        expect(calls).toEqual([]);
+        events.emit("commit");
+        await expect(result).rejects.toThrow("HTTP 408");
+        await expect(remove()).rejects.toThrow("409");
+        const attempt = [`GET networks/${id}/json`, `GET networks/${name}/json`, `DELETE networks/${name}`];
+        expect(calls).toEqual(attempt);
+        borrower.close();
+        await once(events, "absent");
+        await remove();
+        expect(calls).toEqual([...attempt, ...attempt, `GET networks/${id}/json`]);
+        expect(network).toBeUndefined();
+      } finally {
+        events.emit("timeout");
+        events.emit("commit");
+        owner.close();
+        borrower.close();
+      }
+    }
+  );
+});
+
 it("locks named volumes through attachment and cleanup across helper sessions", { timeout: 10000 }, async () => {
   const context = await mkdtemp(join(dir, "context-"));
   await writeFile(join(context, "Dockerfile"), "FROM scratch");
@@ -1234,6 +1406,7 @@ it("locks named volumes through attachment and cleanup across helper sessions", 
   let image: object | undefined;
   const names = [`a-${randomUUID()}`, `b-${randomUUID()}`];
   const fresh = `0-${randomUUID()}`;
+  const external = `external-${randomUUID()}`;
   const volumes = new Map<string, object>();
   const events = new EventEmitter();
   const id = "c".repeat(64);
@@ -1272,6 +1445,7 @@ it("locks named volumes through attachment and cleanup across helper sessions", 
       events.emit("attaching");
       await once(events, "attach");
       implicit = [...names, fresh].some((n) => !volumes.has(n));
+      volumes.set(external, { Name: external });
       container = { Name: spec.name, Id: id, Config: { Labels: spec.labels } };
       return res.end(JSON.stringify({ Id: id }));
     }
@@ -1305,7 +1479,7 @@ it("locks named volumes through attachment and cleanup across helper sessions", 
     }),
     async (api) => {
       const [owner, borrower] = await helperPair(api);
-      const claim = (session: Session, name: string) => session.run({ op: "create", kind: "volumes", name, spec: {} });
+      const claim = (session: Session, name: string) => session.run({ op: "allocate", kind: "volumes", name });
       const client = new LibpodContainerClient(api, () => borrower);
       try {
         for (const name of names) {
@@ -1319,9 +1493,10 @@ it("locks named volumes through attachment and cleanup across helper sessions", 
           dockerfile: "Dockerfile",
           deleteOnExit: true,
         });
+        await claim(borrower, fresh);
         const result = client.create({
           Image: "probe",
-          HostConfig: { Binds: [`${names[1]}:/b:rw`, `${names[0]}:/a:ro`, `${fresh}:/c:rw`] },
+          HostConfig: { Binds: [`${names[1]}:/b:rw`, `${names[0]}:/a:ro`, `${fresh}:/c:rw`, `${external}:/d:rw`] },
         });
         void result.catch(() => undefined);
         await once(events, "attaching");
@@ -1337,15 +1512,15 @@ it("locks named volumes through attachment and cleanup across helper sessions", 
         await expect(
           client.create({ Image: "probe", HostConfig: { Binds: [`${names[0]}:/x:rw`, `${fresh}:/y:rw`] } })
         ).rejects.toThrow("busy");
-        expect(await claim(borrower, fresh)).toBe(fresh);
+        expect(await claim(borrower, fresh)).toBe("");
         const removed = names.map((name) => once(events, `absent:${name}`));
         events.emit("remove");
         await client.remove(attached);
         await Promise.all(removed);
-        expect([...volumes.keys()]).toEqual([fresh]);
+        expect([...volumes.keys()]).toEqual([fresh, external]);
         borrower.close();
         await once(events, `absent:${fresh}`);
-        expect(volumes.size).toBe(0);
+        expect([...volumes.keys()]).toEqual([external]);
       } finally {
         events.emit("attach");
         events.emit("remove");
@@ -1508,6 +1683,206 @@ it("drains a failed build after EOF by exact verified tag without pruning other 
   );
 });
 
+describe.each(["networks", "volumes"] as const)("managed %s", (kind) => {
+  const network = kind === "networks";
+  const id = "a".repeat(64);
+  const created = "2026-01-01T00:00:00Z";
+  const identity = network ? { id, created } : { CreatedAt: created };
+  const nameKey = network ? "name" : "Name";
+  const labelsKey = network ? "labels" : "Labels";
+  const session = "org.testcontainers.session-id";
+  const owner = "org.testcontainers.libpod.owner";
+  const conflict = (name: string) =>
+    network
+      ? {
+          response: 409,
+          cause: "network already exists",
+          message: `network name ${name} already used: network already exists`,
+        }
+      : {
+          response: 500,
+          cause: "volume already exists",
+          message: `volume with name ${name} already exists: volume already exists`,
+        };
+
+  it("retries only proven collisions with new ULIDs and drains just the verified winner", async () => {
+    const names: string[] = [];
+    const deletes: string[] = [];
+    const markers = new Set<string>();
+    const sessions = new Set<string>();
+    let winner: object | undefined;
+    const before = Date.now();
+    const inspectCandidate: RequestListener = (req, res) => {
+      if (deletes.length) {
+        return res.writeHead(404).end();
+      }
+      const target = req.url?.split("/")[4] ?? "";
+      names.push(target);
+      if (names.length === 1) {
+        return res.end(JSON.stringify({ [nameKey]: target, ...identity }));
+      }
+      return res.writeHead(404).end();
+    };
+    await serve(
+      async (req, res) => {
+        if (req.method === "POST") {
+          const body = (await json(req)) as Record<string, unknown>;
+          const labels = body[labelsKey] as Record<string, string>;
+          markers.add(labels[owner]);
+          sessions.add(labels[session]);
+          if (names.length === 2) {
+            const error = conflict(body[nameKey] as string);
+            return res.writeHead(error.response).end(JSON.stringify(error));
+          }
+          winner = { ...body, ...identity };
+        } else if (req.method === "DELETE") {
+          deletes.push(req.url ?? "");
+          winner = undefined;
+          return res.end("[]");
+        } else if (!winner) {
+          return inspectCandidate(req, res);
+        }
+        res.end(JSON.stringify(winner));
+      },
+      async (api) => {
+        const ownership = new Ownership(api);
+        const result = await allocate(kind, (action) => ownership.dispatch(action));
+        expect(result.name).toBe(names[2]);
+        expect(result.id).toBe(network ? id : names[2]);
+        expect(new Set(names).size).toBe(3);
+        for (const name of names) {
+          expect(name).toMatch(/^tc-[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+          const timestamp = [...name.slice(3, 13)].reduce(
+            (ms, c) => ms * 32 + "0123456789ABCDEFGHJKMNPQRSTVWXYZ".indexOf(c),
+            0
+          );
+          expect(timestamp).toBeGreaterThanOrEqual(before);
+          expect(timestamp).toBeLessThanOrEqual(Date.now());
+        }
+        expect(markers.size).toBe(2);
+        expect(sessions.size).toBe(1);
+        await ownership.cleanup();
+        expect(deletes).toEqual([`/v5.4.2/libpod/${kind}/${result.name}`]);
+      }
+    );
+  });
+
+  it("bounds consecutive conflicts without adopting the existing resource", async () => {
+    const names: string[] = [];
+    await serve(
+      (req, res) => {
+        if (req.method !== "GET") {
+          return res.writeHead(400).end();
+        }
+        const name = req.url?.split("/")[4] ?? "";
+        names.push(name);
+        res.end(JSON.stringify({ [nameKey]: name, ...identity }));
+      },
+      async (api) => {
+        const ownership = new Ownership(api);
+        await expect(allocate(kind, (action) => ownership.dispatch(action))).rejects.toThrow("collision limit");
+        expect(names).toHaveLength(3);
+        if (network) {
+          await expect(
+            ownership.dispatch({ op: "create", kind: "networks", name: names[0], spec: {} })
+          ).rejects.toThrow("already exists");
+        }
+        await ownership.cleanup();
+      }
+    );
+  });
+
+  it.each(["lost", "timeout", "generic", "wrong name", "malformed", "bad receipt"])(
+    "reconciles %s once despite lag, stale and mismatched observations",
+    async (failure) => {
+      const posts: string[] = [];
+      const deletes: string[] = [];
+      let info: Record<string, unknown> | undefined;
+      let reads = 0;
+      const create: RequestListener = async (req, res) => {
+        const body = (await json(req)) as Record<string, unknown>;
+        posts.push(body[nameKey] as string);
+        info = { ...body, ...identity };
+        const error = conflict("wrong");
+        switch (failure) {
+          case "lost":
+            return res.destroy();
+          case "timeout":
+            return res.writeHead(408).end();
+          case "generic":
+            return res.writeHead(500).end('{"cause":"unknown"}');
+          case "wrong name":
+            return res.writeHead(error.response).end(JSON.stringify(error));
+          case "malformed":
+            return res.end("{");
+          default:
+            return res.end(JSON.stringify({ [nameKey]: body[nameKey] }));
+        }
+      };
+      const inspect: RequestListener = (_, res) => {
+        reads++;
+        if (reads === 1) {
+          return res.writeHead(503).end();
+        }
+        if (reads === 2) {
+          return res.writeHead(404).end();
+        }
+        if (reads === 3 || reads === 4) {
+          return res.end(
+            JSON.stringify({
+              ...info,
+              [labelsKey]: { ...(info?.[labelsKey] as object), [reads === 3 ? session : owner]: randomUUID() },
+            })
+          );
+        }
+        res.end(JSON.stringify(info));
+      };
+      await serve(
+        (req, res) => {
+          if (req.method === "POST") {
+            return create(req, res);
+          }
+          if (!info) {
+            return res.writeHead(404).end();
+          }
+          if (req.method === "DELETE") {
+            deletes.push(`${reads}:${req.url}`);
+            info = undefined;
+            return res.end("[]");
+          }
+          return inspect(req, res);
+        },
+        async (api) => {
+          const ownership = new Ownership(api);
+          const pending = allocate(kind, (action) => ownership.dispatch(action));
+          const drain = failure === "lost" ? ownership.cleanup() : undefined;
+          await expect(pending).rejects.toThrow();
+          await (drain ?? ownership.cleanup());
+          expect(posts).toHaveLength(1);
+          expect(deletes).toEqual([`${network ? 7 : 5}:/v5.4.2/libpod/${kind}/${posts[0]}`]);
+        }
+      );
+    }
+  );
+});
+
+it("leaves absent explicit volume names to the engine and never reserves them", async () => {
+  const calls: string[] = [];
+  await serve(
+    (req, res) => {
+      calls.push(`${req.method} ${req.url?.split("/libpod/")[1]}`);
+      res.writeHead(req.method === "GET" ? 404 : 400).end();
+    },
+    async (api) => {
+      const ownership = new Ownership(api);
+      await expect(
+        ownership.dispatch({ op: "create", kind: "containers", name: "probe", spec: { volumes: [{ Name: "caller" }] } })
+      ).rejects.toThrow("400");
+      expect(calls).toEqual(["GET volumes/caller/json", "POST containers/create"]);
+    }
+  );
+});
+
 it("never registers an existing volume, even if it carries an owner label", async () => {
   const methods: string[] = [];
   await serve(
@@ -1517,7 +1892,7 @@ it("never registers an existing volume, even if it carries an owner label", asyn
     },
     async (api) => {
       const ownership = new Ownership(api);
-      await ownership.dispatch({ op: "create", kind: "volumes", name: "existing", spec: {} });
+      expect(await ownership.dispatch({ op: "allocate", kind: "volumes", name: "existing" })).toBe("");
       await ownership.cleanup();
       expect(methods).toEqual(["GET"]);
     }
@@ -1535,10 +1910,16 @@ it("serializes concurrent claims, drains on EOF and never deletes the external v
         posts.push(spec.Name);
         if (spec.Name === "external") {
           volumes.set(spec.Name, { Name: spec.Name });
-          return res.writeHead(500).end();
+          return res.writeHead(500).end(
+            JSON.stringify({
+              cause: "volume already exists",
+              message: "volume with name external already exists: volume already exists",
+              response: 500,
+            })
+          );
         }
         volumes.set(spec.Name, { ...spec, CreatedAt: "2026-01-01T00:00:00Z" });
-        return res.end(JSON.stringify(spec));
+        return res.end(JSON.stringify(volumes.get(spec.Name)));
       }
       const name = req.url?.split("/")[4] ?? "";
       if (req.method === "DELETE") {
@@ -1553,12 +1934,12 @@ it("serializes concurrent claims, drains on EOF and never deletes the external v
     },
     async (api) => {
       const ownership = new Ownership(api);
-      const create = (name: string) => ownership.dispatch({ op: "create", kind: "volumes", name, spec: {} });
+      const create = (name: string) => ownership.dispatch({ op: "allocate", kind: "volumes", name });
       const pending = Promise.all([create("probe"), create("probe"), create("external")]);
       const closed = ownership.cleanup();
       expect(ownership.cleanup()).toBe(closed);
       await expect(create("late")).rejects.toThrow("closed");
-      expect(await pending).toEqual(["probe", "probe", "external"]);
+      expect(await pending).toEqual(["probe", "", ""]);
       await closed;
       expect(posts.sort()).toEqual(["external", "probe"]);
       expect(deletes).toEqual(["probe"]);

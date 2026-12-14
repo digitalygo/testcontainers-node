@@ -5,13 +5,17 @@ import { getReaper } from "../reaper/reaper";
 import { createLabels, LABEL_TESTCONTAINERS_SESSION_ID } from "../utils/labels";
 
 export class Network {
-  constructor(private readonly uuid: Uuid = new RandomUuid()) {}
+  constructor(private readonly uuid?: Uuid) {}
 
   public async start(): Promise<StartedNetwork> {
     const client = await getContainerRuntimeClient();
     const reaper = client.provider === "podman" ? undefined : await getReaper(client);
 
-    const name = this.uuid.nextUuid();
+    if (!this.uuid && client.network.createManaged) {
+      const { network, name } = await client.network.createManaged(createLabels());
+      return new StartedNetwork(client, name, network);
+    }
+    const name = (this.uuid ?? new RandomUuid()).nextUuid();
     log.info(`Starting network "${name}"...`);
 
     const labels = createLabels();

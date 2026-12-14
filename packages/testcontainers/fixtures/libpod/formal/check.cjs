@@ -21,7 +21,7 @@ function dispatch(slot, kind, send) {
       break;
     case "posted":
       if (kind !== "image") {
-        send("409", { phase: "settled", object: "sibling", reservation: "none" });
+        send("exact conflict", { phase: "settled", object: "sibling", reservation: "none" });
         send("conflict lost", { phase: "settled", object: "sibling" });
       }
       send("request lost", { phase: "settled" });
@@ -273,11 +273,13 @@ function inspectPull(reference, info) {
 const tag = "images/localhost/probe:one";
 const mounts = ["volumes/b", "volumes/a", "volumes/b"];
 const build = { op: "build", keys: [tag] };
-const attach = { op: "attach", keys: mounts };
+const attach = { op: "attach", keys: mounts, expected: ["volumes/a", "volumes/b"] };
+const network = { op: "attach", keys: ["networks/probe"], expected: ["networks/probe"] };
 const cleanup = (key) => ({ op: "remove", keys: [key] });
 
 function race(label, first, second, required, initialBindings = {}) {
   const operations = [first, second];
+  const dependencies = operations.find(({ op }) => op === "attach")?.expected ?? [];
   const keys = operations.map((action) => [...new Set(action.keys)].sort());
   const actors = operations.map(({ op }) => ({ phase: "acquire", held: [], waited: false, eof: op === "remove" }));
   const bindings = Object.fromEntries(
@@ -338,11 +340,23 @@ function race(label, first, second, required, initialBindings = {}) {
         if (["old", "new"].includes(bindings[protectedKey]) && !(op === "pull" && event === "commit")) {
           assert.equal(after.bindings[protectedKey], bindings[protectedKey], path);
         }
+        if (op === "attach") {
+          assert.ok(!next.reservation, path);
+          for (const key of dependencies) {
+            if (key.startsWith("networks/")) {
+              assert.equal(after.bindings[key], bindings[key], path);
+              if (event === "commit") assert.equal(bindings[key], "owner", path);
+            }
+            const expected = event === "commit" ? bindings[key] ?? "external" : bindings[key];
+            assert.equal(after.bindings[key], expected, path);
+            if (event === "commit" && !bindings[key]) seen.add("implicit external");
+          }
+        }
         if (attached) {
-          for (const key of mounts) assert.equal(after.bindings[key], bindings[key], path);
+          for (const key of dependencies) assert.equal(after.bindings[key], bindings[key], path);
         }
         if (["lookup", "send", "sent", "observe", "quarantined"].includes(next.phase) || next.pending) {
-          assert.deepEqual(next.held, op === "attach" ? ["volumes/a", "volumes/b"] : names, path);
+          assert.deepEqual(next.held, op === "attach" ? dependencies : names, path);
         }
         if (actor.unknown && next.phase === "release") {
           assert.equal(event, "verified", path);
@@ -355,6 +369,11 @@ function race(label, first, second, required, initialBindings = {}) {
         if (eof) assert.ok(next.eof, path);
         if (event === "commit" && eof && op !== "remove") seen.add("commit after EOF");
         if (event === "commit" && ["dead", "quarantined"].includes(phase)) seen.add(`late ${phase}`);
+        if (event === "DELETE") {
+          assert.equal(next.force, false, path);
+          assert.equal(bindings[name], "owner", path);
+        }
+        if (event === "missing network") seen.add(event);
         if (event === "in use") seen.add("refusal");
         if (event === "verified" && actor.retried) seen.add("retry verified");
         if (next.phase === "done" && actor.rollback) seen.add("rollback");
@@ -366,15 +385,21 @@ function race(label, first, second, required, initialBindings = {}) {
       if (actor.pending) {
         const changes = { pending: false };
         if (op === "attach") {
-          for (const key of names) assert.notEqual(bindings[key], undefined, trace);
-          step("commit", changes, { attached: true });
+          if (names.some((key) => key.startsWith("networks/") && !bindings[key])) {
+            step("missing network", { ...changes, refused: true });
+          } else {
+            const mounted = { ...bindings };
+            for (const key of names) mounted[key] ??= "external";
+            assert.ok(!actor.reservation, trace);
+            step("commit", changes, { attached: true, bindings: mounted });
+          }
         } else if (op === "pull") {
           step("commit", changes, { bindings: { ...bindings, [name]: "new" } });
           if (actor.before) step("commit", changes);
         } else {
           if (op === "build") assert.equal(bindings[name], undefined, trace);
           else assert.equal(bindings[name], "owner", trace);
-          if (op === "remove" && attached) step("in use", { ...changes, refused: true });
+          if (op === "remove" && attached && !actor.force) step("in use", { ...changes, refused: true });
           else step("commit", changes, { bindings: { ...bindings, [name]: op === "remove" ? undefined : i } });
         }
       }
@@ -409,22 +434,19 @@ function race(label, first, second, required, initialBindings = {}) {
             seen.add("existing");
             step("reject existing", end);
           } else if (op === "remove" && bindings[name] !== "owner") step("reject replacement", end);
-          else {
-            const prepared = { ...bindings };
-            if (op === "attach") for (const key of names) prepared[key] ??= "borrower";
-            step("inspect and prepare", { phase: "send" }, { bindings: prepared });
-          }
+          else step("inspect without adoption", { phase: "send" });
           break;
         }
         case "send":
           step(op === "remove" ? "DELETE" : "POST", {
             phase: "sent",
             pending: true,
+            ...(op === "remove" ? { force: false } : {}),
             ...(op === "build" || op === "pull" ? { reservation: op === "build" } : {}),
           });
           break;
         case "sent":
-          if (!actor.pending) step(actor.refused ? "409" : op === "pull" ? "pull report" : "receipt and readback", end);
+          if (!actor.pending) step(actor.refused ? "refusal" : op === "pull" ? "pull report" : "receipt and readback", end);
           if (i === 0) step("lost response", { phase: "observe", unknown: true });
           break;
         case "observe": {
@@ -479,13 +501,20 @@ assert.deepEqual(race("same tag", build, build, [...exclusion, "existing", "comm
 assert.deepEqual(race("distinct tags", build, { op: "build", keys: [`${tag}2`] }, ["parallel lookup"]), [696, 1552]);
 assert.deepEqual(race("tag cleanup", cleanup(tag), build, exclusion), [404, 700]);
 assert.deepEqual(
-  race("volume cleanup", cleanup("volumes/b"), attach, [...exclusion, "rollback", "refusal"]),
+  race("volume cleanup", cleanup("volumes/b"), attach, [...exclusion, "rollback", "refusal", "implicit external"]),
   [589, 1098]
 );
 assert.deepEqual(
-  race("mounts", attach, cleanup("volumes/a"), [...exclusion, "commit after EOF", "refusal"]),
-  [1258, 2486]
+  race("mounts", attach, cleanup("volumes/a"), [...exclusion, "commit after EOF", "refusal", "implicit external"]),
+  [1242, 2476]
 );
+
+const networkCases = [...exclusion, "refusal", "missing network"];
+assert.deepEqual(
+  race("network attachment", network, cleanup("networks/probe"), [...networkCases, "commit after EOF"]),
+  [834, 1610]
+);
+assert.deepEqual(race("network cleanup", cleanup("networks/probe"), network, networkCases), [417, 719]);
 
 const ordinary = pull("probe:latest");
 const forced = pull("localhost/probe", true);
@@ -505,6 +534,73 @@ const refresh = [...exclusion, "unchanged quarantine", "unverified quarantine"];
 assert.deepEqual(race("refresh", pull(canonical, true), protectedBuild, refresh, external), [978, 2511]);
 assert.deepEqual(race("short alias refresh", ordinary, protectedBuild, refresh, external), [978, 2511]);
 assert.deepEqual(race("exact reuse", pull(canonical), protectedBuild, ["reuse exact", "existing"], external), [178, 405]);
+
+function generated(kind) {
+  const initial = { phase: "candidate", attempt: 1, eof: false, posts: [], reserved: false, binding: "none", sweep: 0 };
+  const queue = new Map([[JSON.stringify(initial), kind]]);
+  const seen = new Set();
+  let edges = 0;
+  for (const [encoded, trace] of queue) {
+    const state = JSON.parse(encoded);
+    const { phase, attempt, eof, posts, reserved, binding, sweep } = state;
+    function step(event, changes) {
+      const next = { ...state, ...changes };
+      const path = `${trace} > ${event}`;
+      edges++;
+      assert.ok(next.attempt <= 3 && new Set(next.posts).size === next.posts.length, path);
+      if (next.attempt !== attempt) {
+        assert.ok(["occupied", "exact conflict"].includes(event) && !eof && !next.reserved, path);
+        assert.equal(next.attempt, attempt + 1, path);
+      }
+      if (event === "POST") assert.ok(reserved && binding === "none" && !state.uncertain, path);
+      if (state.uncertain) assert.deepEqual(next.posts, posts, path);
+      if (binding === "sibling") assert.equal(next.binding, "sibling", path);
+      if (event === "DELETE") {
+        assert.ok(eof && phase === "verified" && reserved && binding === "ours", path);
+        if (state.uncertain && sweep > 0) seen.add("late recovery");
+      }
+      if (next.phase === "done" && next.binding === "ours") assert.equal(next.sweep, passes, path);
+      if (event === "exact conflict" && attempt === 3 && !eof) seen.add("exhaustion");
+      if (event === "POST" && attempt === 3) seen.add("third attempt");
+      if (event === "late success" && eof) seen.add("commit after EOF");
+      seen.add(event);
+      const key = JSON.stringify(next);
+      if (!queue.has(key)) queue.set(key, path);
+    }
+    function collision(event) {
+      const retry = !eof && attempt < 3;
+      step(event, { phase: retry ? "candidate" : "done", attempt: attempt + Number(retry), reserved: false, binding: retry ? "none" : "sibling" });
+    }
+    if (phase === "done") continue;
+    if (!eof) step("EOF", { eof: true });
+    if (binding === "delayed") step("late success", { binding: "ours" });
+    if (phase === "candidate") {
+      collision("occupied");
+      step("reserve", { phase: "reserved", reserved: true });
+    } else if (phase === "reserved") {
+      step("POST", { phase: "posted", posts: [...posts, attempt] });
+    } else if (phase === "posted") {
+      collision("exact conflict");
+      step("receipt and inspect", { phase: "settled", binding: "ours" });
+      for (const result of ["delayed", "ours", "sibling", "none"]) {
+        step("lost or ambiguous", { phase: "settled", uncertain: true, binding: result });
+      }
+    } else if (phase === "settled" && eof) {
+      const retry = { sweep: sweep + 1, phase: sweep + 1 === passes ? "done" : "settled" };
+      for (const field of ["session", "allocation", "name", "timestamp", "transient", "404"]) step(`reject ${field}`, retry);
+      if (kind === "networks") step("reject ID", retry);
+      if (binding === "ours") step("pin and verify", { phase: "verified" });
+    } else if (phase === "verified") {
+      step("DELETE", { phase: "done", reserved: false, binding: "none" });
+    }
+  }
+  for (const event of ["exhaustion", "third attempt", "late recovery", "commit after EOF", "reject session", "reject allocation", "reject 404"]) assert.ok(seen.has(event), event);
+  console.log(`generated ${kind}: ${queue.size} states, ${edges} transitions`);
+  return [queue.size, edges];
+}
+
+assert.deepEqual(generated("networks"), [323, 1029]);
+assert.deepEqual(generated("volumes"), [323, 924]);
 
 // Outside the trusted schedule, a different writer can win either check-to-use gap.
 for (const operation of ["POST", "DELETE"]) {
