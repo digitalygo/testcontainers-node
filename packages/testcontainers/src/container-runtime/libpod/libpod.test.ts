@@ -10,7 +10,7 @@ import { json, text } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
 import tar from "tar-fs";
-import type { InspectResult } from "../../index";
+import type { InspectResult, WaitStrategy } from "../../index";
 import { ImageName } from "../image-name";
 import { allocate } from "./allocation";
 import { podmanClient } from "./client";
@@ -506,9 +506,9 @@ describe("native public adapter", { concurrent: false }, () => {
 
   async function withProvider(
     handler: RequestListener,
-    test: (lib: typeof import("../../index"), close: () => void) => Promise<void>
+    test: (lib: typeof import("../../index"), close: () => void, server: Server) => Promise<void>
   ) {
-    await serve(handler, async (api) => {
+    await serve(handler, async (api, server) => {
       vi.stubEnv("TESTCONTAINERS_PROVIDER", "podman");
       vi.stubEnv("CONTAINER_HOST", `unix://${api.socket}`);
       vi.stubEnv("DOCKER_HOST", `unix://${api.socket}`);
@@ -530,7 +530,7 @@ describe("native public adapter", { concurrent: false }, () => {
         }
       };
       try {
-        await test(await import("../../index.js"), close);
+        await test(await import("../../index.js"), close, server);
       } finally {
         vi.doUnmock("./session");
         close();
@@ -638,7 +638,9 @@ describe("native public adapter", { concurrent: false }, () => {
     return res.end(Buffer.concat([Buffer.from([1, 0, 0, 0, 0, 0, 0, 6]), Buffer.from("ready\n")]));
   }
 
-  function containerRoutes() {
+  function containerRoutes(port?: number) {
+    const ports = port ? { "8080/tcp": [{ HostIp: "127.0.0.1", HostPort: String(port) }] } : {};
+    const health = (name: string) => (name === "healthy" ? { Status: "healthy" } : undefined);
     const actions: string[] = [];
     const state = { running: false, spec: undefined as { name: string; labels: object } | undefined };
     const handle: RequestListener = async (req, res) => {
@@ -658,8 +660,8 @@ describe("native public adapter", { concurrent: false }, () => {
               Id: id,
               Name: name,
               Config: { Labels: labels },
-              NetworkSettings: {},
-              State: { Running: state.running },
+              NetworkSettings: { Ports: ports },
+              State: { Running: state.running, Health: health(name) },
             })
           );
         case `GET containers/${id}/logs`:
@@ -836,49 +838,355 @@ describe("native public adapter", { concurrent: false }, () => {
     );
   });
 
-  it("propagates hook, exit status and log errors and cleans up after failed starts", async () => {
+  function withCachedImage(handle: RequestListener): RequestListener {
+    return (req, res) => {
+      const route = req.url?.split("/libpod/")[1];
+      if (route === "info") {
+        return res.end(serverInfo());
+      }
+      if (route === `images/${image}/exists`) {
+        return res.writeHead(204).end();
+      }
+      return handle(req, res);
+    };
+  }
+
+  function readinessRoutes(result: string) {
     const { handle, actions } = containerRoutes();
-    await withProvider(
-      (req, res) => {
-        const route = req.url?.split("/libpod/")[1];
-        if (route === "info") {
-          return res.end(serverInfo());
-        }
-        if (route === `images/${image}/exists`) {
-          return res.writeHead(204).end();
-        }
-        return handle(req, res);
-      },
-      async ({ GenericContainer, Wait }) => {
+    const events = new EventEmitter();
+    async function exec(res: Parameters<RequestListener>[1]) {
+      actions.push("exec");
+      if (result === "expired") {
+        return res.writeHead(503).end();
+      }
+      events.emit("exec");
+      await once(events, "release");
+      if (result === "refused") {
+        return res.writeHead(503).end();
+      }
+      return res.end(JSON.stringify({ Id: id }));
+    }
+    const handler: RequestListener = (req, res) => {
+      const route = req.url?.split("?")[0].split("/libpod/")[1];
+      switch (route) {
+        case `containers/${id}/json`:
+          if (actions.at(-1) !== "prepare") {
+            break;
+          }
+          actions.push("inspect");
+          if (result === "mismatch") {
+            return res.end(JSON.stringify({ Id: networkId, NetworkSettings: {} }));
+          }
+          break;
+        case `containers/${id}/exec`:
+          return exec(res);
+        case `exec/${id}/json`:
+          return res.end(JSON.stringify({ Running: false, ExitCode: 0 }));
+      }
+      return handle(req, res);
+    };
+    return { handler: withCachedImage(handler), actions, events };
+  }
+
+  it.each([
+    { remaining: 0, child: 500, failure: "Startup timeout exhausted" },
+    { remaining: 100, child: 500, failure: 'Log message "missing" not received after 100ms' },
+    { remaining: 500, child: 100, failure: 'Log message "missing" not received after 100ms' },
+    { remaining: 500, child: 200, deadline: 100, failure: 'Log message "missing" not received after 100ms' },
+  ])(
+    "limits second readiness to $remaining ms with a $child ms child",
+    async ({ remaining, child, deadline, failure }) => {
+      const { handler, actions } = readinessRoutes("expired");
+      await withProvider(handler, async ({ GenericContainer, Wait }) => {
         class Probe extends GenericContainer {
-          protected override async containerStarting(info: InspectResult, reused: boolean) {
-            expect(info.state.running).toBe(true);
-            expect(reused).toBe(false);
-            throw new Error("probe hook failed");
+          protected override async prepareContainerForWait() {
+            actions.push("prepare");
+            vi.setSystemTime(Date.now() + 1000 - remaining);
+            const wait = remaining === 0 ? Wait.forSuccessfulCommand("true") : Wait.forLogMessage("missing");
+            const nested = Wait.forAll([wait.withStartupTimeout(child)]);
+            if (deadline !== undefined) {
+              nested.withDeadline(deadline);
+            }
+            this.withWaitStrategy(Wait.forAll([nested]));
           }
         }
-        await expect(new Probe(image).withName("hook").start()).rejects.toThrow("probe hook failed");
-        const run = (name: string) => new GenericContainer(image).withName(name);
-        await expect(run("failed").withWaitStrategy(Wait.forOneShotStartup()).start()).rejects.toThrow("exit code 23");
-        await expect(run("broken").withWaitStrategy(Wait.forLogMessage("A")).start()).rejects.toThrow(
-          "log stream failed"
-        );
-        await expect(
-          run("silent").withStartupTimeout(100).withWaitStrategy(Wait.forLogMessage("A")).start()
-        ).rejects.toThrow("not received after 100ms");
-        const ok = await run("success")
-          .withWaitStrategy(Wait.forAll([Wait.forLogMessage("ready"), Wait.forOneShotStartup()]))
-          .start();
-        await ok.stop();
-        expect(actions).toEqual(
-          ["hook", "failed", "broken", "silent", "success"].flatMap((name) => [
-            `start ${name}`,
-            `stop ${name}`,
-            `remove ${name}`,
-          ])
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          const probe = new Probe(image).withName("silent").withStartupTimeout(1000).withWaitStrategy(Wait.forAll([]));
+          await expect(probe.start()).rejects.toThrow(failure);
+          expect(actions).toEqual(["start silent", "prepare", "inspect", "stop silent", "remove silent"]);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+    }
+  );
+
+  it("rejects malformed second readiness composites without invoking their iterators", async () => {
+    const { handle } = containerRoutes();
+    await withProvider(withCachedImage(handle), async ({ GenericContainer, Wait }) => {
+      const children: WaitStrategy[] = [];
+      const cycle = Wait.forAll(children);
+      children.push(cycle);
+      const sparse = new Array<WaitStrategy>(1);
+      const iterator = vi.fn(() => [].values());
+      sparse[Symbol.iterator] = iterator;
+      for (const strategy of [
+        Wait.forAll([Wait.forAll(sparse)]),
+        Wait.forAll(new Proxy([Wait.forListeningPorts()], {})),
+        cycle,
+      ]) {
+        class Probe extends GenericContainer {
+          protected override async prepareContainerForWait() {
+            this.withWaitStrategy(strategy);
+          }
+        }
+        await expect(new Probe(image).withWaitStrategy(Wait.forAll([])).start()).rejects.toThrow(
+          "Custom Dockerode waits"
         );
       }
-    );
+      expect(iterator).not.toHaveBeenCalled();
+    });
+  });
+
+  it("dispatches the original first-phase native health wait", async () => {
+    const { handle } = containerRoutes();
+    await withProvider(withCachedImage(handle), async ({ GenericContainer, Wait }) => {
+      const health = Wait.forHealthCheck();
+      const started = await new GenericContainer(image)
+        .withName("healthy")
+        .withStartupTimeout(500)
+        .withWaitStrategy(health)
+        .start();
+      await started.stop();
+      expect(health.getStartupTimeout()).toBe(500);
+    });
+  });
+
+  it("drains second readiness listening port exec probes before cleanup on a sibling failure", async () => {
+    const web = createServer().listen(0, "127.0.0.1");
+    try {
+      await once(web, "listening");
+      const address = web.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Missing HTTP port");
+      }
+      const { handle, actions } = containerRoutes(address.port);
+      const events = new EventEmitter();
+      const release = once(events, "release");
+      let probes = 0;
+      const handler: RequestListener = async (req, res) => {
+        if (req.url?.endsWith(`containers/${id}/exec`)) {
+          await text(req);
+          const probe = ++probes;
+          if (probe === 3) {
+            return res.writeHead(503).end();
+          }
+          await release;
+          return res.end(JSON.stringify({ Id: String(probe).repeat(64) }));
+        }
+        if (req.url?.includes("/exec/") && req.url.endsWith("/json")) {
+          return res.end(JSON.stringify({ Running: false, ExitCode: 0 }));
+        }
+        return handle(req, res);
+      };
+      await withProvider(
+        withCachedImage(handler),
+        async ({ GenericContainer, Wait, getContainerRuntimeClient }, _close, server) => {
+          server.on("upgrade", (_, peer) => {
+            peer.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+          });
+          const { container } = await getContainerRuntimeClient();
+          const exec = container.exec.bind(container);
+          vi.spyOn(container, "exec").mockImplementation(async (...args) => {
+            try {
+              const result = await exec(...args);
+              actions.push("settled");
+              return result;
+            } catch (error) {
+              actions.push("refused");
+              events.emit("release");
+              throw error;
+            }
+          });
+          const stop = container.stop.bind(container);
+          vi.spyOn(container, "stop").mockImplementationOnce((...args) => {
+            actions.push("cleanup");
+            return stop(...args);
+          });
+          class Probe extends GenericContainer {
+            protected override async prepareContainerForWait() {
+              this.withWaitStrategy(Wait.forListeningPorts());
+            }
+          }
+          const probe = new Probe(image).withName("ports").withExposedPorts(8080).withWaitStrategy(Wait.forAll([]));
+          await expect(probe.start()).rejects.toThrow("HTTP 503");
+          expect(actions).toEqual([
+            "start ports",
+            "refused",
+            "settled",
+            "settled",
+            "cleanup",
+            "stop ports",
+            "remove ports",
+          ]);
+        }
+      );
+    } finally {
+      web.closeAllConnections();
+      web.close();
+    }
+  });
+
+  it("drains second readiness HTTP requests before cleanup on a sibling failure", async () => {
+    const web = createServer().listen(0, "127.0.0.1");
+    try {
+      await once(web, "listening");
+      const address = web.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Missing HTTP port");
+      }
+      const { handle, actions } = containerRoutes(address.port);
+      const events = new EventEmitter();
+      const request = once(events, "request");
+      const refused = once(events, "refused");
+      web.on("request", async (req, res) => {
+        actions.push(String(req.headers["x-probe"]));
+        if (actions.includes("refused")) {
+          return res.end();
+        }
+        events.emit("request");
+        await refused;
+        res.writeHead(503).end();
+      });
+      const handler: RequestListener = async (req, res) => {
+        if (req.url?.includes(`containers/${id}/exec`)) {
+          await request;
+          actions.push("refused");
+          res.writeHead(503).end();
+          events.emit("refused");
+          return;
+        }
+        return handle(req, res);
+      };
+      await withProvider(withCachedImage(handler), async ({ GenericContainer, Wait }) => {
+        class Probe extends GenericContainer {
+          protected override async prepareContainerForWait() {
+            const http = Wait.forHttp("/", 8080)
+              .withHeaders({ "x-probe": "synthetic" })
+              .withReadTimeout(300)
+              .withStartupTimeout(2000);
+            this.withWaitStrategy(
+              Wait.forAll([Wait.forSuccessfulCommand("true"), Wait.forAll([http])]).withDeadline(1000)
+            );
+          }
+        }
+        const probe = new Probe(image)
+          .withName("web")
+          .withExposedPorts(8080)
+          .withStartupTimeout(1500)
+          .withWaitStrategy(Wait.forAll([]));
+        await expect(probe.start()).rejects.toThrow("HTTP 503");
+        expect(actions).toEqual(["start web", "synthetic", "refused", "synthetic", "stop web", "remove web"]);
+      });
+    } finally {
+      web.closeAllConnections();
+      web.close();
+    }
+  });
+
+  it.each(["ready", "refused", "mismatch", "custom", "late"] as const)(
+    "gates startup on the owned second wait: %s",
+    async (result) => {
+      const { handler, actions, events } = readinessRoutes(result);
+      const custom = vi.fn<() => Promise<void>>();
+      await withProvider(handler, async ({ GenericContainer, Wait }, _close, server) => {
+        server.on("upgrade", (_, peer) => {
+          peer.end("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n");
+        });
+        class Probe extends GenericContainer {
+          protected override async prepareContainerForWait() {
+            actions.push("prepare");
+            const command = Wait.forSuccessfulCommand("true");
+            if (result === "custom") {
+              command.waitUntilReady = custom;
+            }
+            const selected = Wait.forAll([Wait.forAll([command])]);
+            if (result === "late") {
+              selected.withDeadline(1000);
+            }
+            this.withWaitStrategy(selected);
+          }
+
+          protected override async containerStarted() {
+            actions.push("started");
+          }
+        }
+        const start = new Probe(image).withName("probe").withWaitStrategy(Wait.forLogMessage("ready")).start();
+        const expected = ["start probe", "prepare", "inspect"];
+        if (result === "ready" || result === "refused" || result === "late") {
+          expected.push("exec");
+          try {
+            await Promise.race([once(events, "exec", { signal: AbortSignal.timeout(3000) }), start]);
+            expect(actions).toEqual(expected);
+            if (result === "late") {
+              vi.spyOn(Date, "now").mockReturnValue(Date.now() + 2000);
+            }
+          } finally {
+            events.emit("release");
+          }
+        }
+        if (result === "ready") {
+          const container = await start;
+          expected.push("started");
+          expect(container.getId()).toBe(id);
+          await container.stop();
+        } else {
+          const failures = {
+            refused: "HTTP 503",
+            mismatch: "identity changed",
+            custom: "Custom Dockerode waits",
+            late: "Readiness check exceeded 1000ms",
+          };
+          await expect(start).rejects.toThrow(failures[result]);
+        }
+        expect(custom).not.toHaveBeenCalled();
+        expect(actions).toEqual([...expected, "stop probe", "remove probe"]);
+      });
+    }
+  );
+
+  it("propagates hook, exit status and log errors and cleans up after failed starts", async () => {
+    const { handle, actions } = containerRoutes();
+    await withProvider(withCachedImage(handle), async ({ GenericContainer, Wait }) => {
+      class Probe extends GenericContainer {
+        protected override async containerStarting(info: InspectResult, reused: boolean) {
+          expect(info.state.running).toBe(true);
+          expect(reused).toBe(false);
+          throw new Error("probe hook failed");
+        }
+      }
+      await expect(new Probe(image).withName("hook").start()).rejects.toThrow("probe hook failed");
+      const run = (name: string) => new GenericContainer(image).withName(name);
+      await expect(run("failed").withWaitStrategy(Wait.forOneShotStartup()).start()).rejects.toThrow("exit code 23");
+      await expect(run("broken").withWaitStrategy(Wait.forLogMessage("A")).start()).rejects.toThrow(
+        "log stream failed"
+      );
+      await expect(
+        run("silent").withStartupTimeout(100).withWaitStrategy(Wait.forLogMessage("A")).start()
+      ).rejects.toThrow("not received after 100ms");
+      const ok = await run("success")
+        .withWaitStrategy(Wait.forAll([Wait.forLogMessage("ready"), Wait.forOneShotStartup()]))
+        .start();
+      await ok.stop();
+      expect(actions).toEqual(
+        ["hook", "failed", "broken", "silent", "success"].flatMap((name) => [
+          `start ${name}`,
+          `stop ${name}`,
+          `remove ${name}`,
+        ])
+      );
+    });
   });
 });
 

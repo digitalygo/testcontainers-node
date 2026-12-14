@@ -46,6 +46,22 @@ npm run build -w testcontainers &&
 TESTCONTAINERS_LIBPOD_LIVE=1 node --test packages/testcontainers/fixtures/libpod/live.cjs
 ```
 
+## Second readiness check
+
+`readiness` explores 53 states and 81 transitions for one verified native create, one starter and one additional wait. The initial handle is the object returned by `LibpodContainerClient.create`, not a lookup with the same ID. `GenericContainer.startCreatedContainer` waits for the starter, passes the started wrapper to `KafkaContainer.prepareContainerForWait` to copy the script and restore the original strategy, then inspects the create handle again. Only a matching ID and a built-in selection validated by `nativeWait` permit the second `waitForContainer` on that handle and its original bound ports. `LibpodContainerClient.ownedId` rejects a reconstructed handle before exec. The started hook, including any non-KRaft SCRAM provisioning, must follow successful readiness. Failures reject startup and direct cleanup to the original allocation through `waitForContainer` or `GenericContainer.startContainer`.
+
+The model covers an unset budget and three pairs of remaining time and explicit child timeout: (0, 2), (1, 2) and (2, 1). `NativeReadinessWait` rejects exhaustion before dispatch. `limits second readiness` advances the clock during preparation and checks for no exec at exhaustion, the remaining budget and shorter child or nested composite limits. `rejects malformed second readiness composites` checks that an iterator cannot hide a missing entry.
+
+The two-branch case uses remaining time 3, child timeout 2 and nested deadline 1. It explores both completion orders, success, failure, late completion and up to one HTTP retry. No cleanup or success is allowed with a branch pending. `nativeWait` snapshots the leaves and passes each its shortest limit. `NativeReadinessWait` checks for late success and `drain` waits for every branch before propagating failure to `waitForContainer`, including parallel port checks and their exec calls. `drains second readiness HTTP requests` checks that a synthetic loopback retry finishes before stop and removal despite a sibling refusal. The bound limits readiness, not how long cleanup must wait: an in-flight call or retry interval can overrun it. The model assumes each leaf stops issuing requests when its promise settles and does not prove termination. Docker and ordinary first-phase health dispatch are outside this model.
+
+Run the checker above and this controlled socket conformance suite:
+
+```bash
+npm test -- packages/testcontainers/src/container-runtime/libpod/libpod.test.ts
+```
+
+`gates startup on the owned second wait` holds a real command wait at the exec request. It checks ordering, success, HTTP refusal, changed inspect ID, a modified nested wait and one removal of the original container. `rejects fake handles` checks lookup rejection separately. The Kafka suites exercise the actual script and default listening ports. The model collapses starter failure and copy failure, treats inspection failure as mismatch, and assumes a single trusted runtime and successful cleanup transport. It checks cleanup targeting, not recovery after an outage. It does not model broker scheduling, clocks, protocol behavior, SCRAM internals, reuse or parallel starts.
+
 ## State and properties
 
 Start with an unready helper, open IPC, no records and two idle slots. Each slot accepts at most one operation. Readiness gates admission. EOF can precede readiness or interrupt either or both operations at any boundary. An accepted operation can still POST after EOF. Cleanup must wait for all accepted tasks to settle. The server object, name reservation, provisional candidate and pinned identity are separate facts. `rejected`, `stale` and `missed` record witness history only. They never authorize an operation. A lost response can mean no commit, a visible commit or a commit visible only on retry. For non-build creates, a sibling may also win a conflict.

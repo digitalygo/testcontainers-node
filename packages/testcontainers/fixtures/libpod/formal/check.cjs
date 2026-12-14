@@ -697,6 +697,102 @@ function generated(kind) {
 assert.deepEqual(generated("networks"), [323, 1029]);
 assert.deepEqual(generated("volumes"), [323, 924]);
 
+function readiness() {
+  const created = { phase: "starter", handle: "owned" };
+  const queue = new Map([[JSON.stringify(created), "verified create"]]);
+  const seen = new Set();
+  let edges = 0;
+  for (const [encoded, trace] of queue) {
+    const state = JSON.parse(encoded);
+    function step(event, changes, target) {
+      const next = { ...state, ...changes };
+      const path = `${trace} > ${event}`;
+      edges++;
+      if (target) assert.equal(target, created.handle, path);
+      if (next.phase === "waiting") {
+        assert.ok(next.prepared && next.match && next.trusted, path);
+        if (state.remaining !== undefined) {
+          assert.ok(state.remaining > 0 && next.limit === Math.min(state.remaining, state.child), path);
+        }
+        assert.equal(target, created.handle, path);
+      }
+      if (next.phase === "drain") {
+        assert.ok(next.prepared && next.match && next.trusted && next.pending.length > 0, path);
+        assert.equal(next.limit, Math.min(next.remaining, next.child, next.deadline), path);
+        assert.equal(target, created.handle, path);
+      }
+      if (["ready", "cleanup", "rejected"].includes(next.phase)) assert.ok(!next.pending?.length, path);
+      if (next.ready && !state.ready) assert.ok(["waiting", "drain"].includes(state.phase) && !next.branchFailed && event === "wait passed", path);
+      if (next.phase === "started") assert.ok(state.ready && !state.failed, path);
+      if (state.failed) assert.equal(next.phase, "rejected", path);
+      if (next.phase === "rejected") assert.ok(state.failed && target === created.handle, path);
+      seen.add(event);
+      const key = JSON.stringify(next);
+      if (!queue.has(key)) queue.set(key, path);
+    }
+    const fail = { phase: "cleanup", failed: true };
+    switch (state.phase) {
+      case "starter":
+        step("starter failed", fail);
+        step("starter ready and copied", { phase: "inspect", prepared: true });
+        break;
+      case "inspect":
+        step("identity mismatch", fail);
+        step("fresh match", { phase: "select", match: true });
+        break;
+      case "select":
+        step("custom wait", fail);
+        for (const handle of [state.handle, "lookup"]) {
+          if (handle === state.handle) step("exec", { phase: "waiting", trusted: true }, handle);
+          else step("unowned", fail);
+        }
+        step("nested probes", { phase: "drain", trusted: true, remaining: 3, child: 2, deadline: 1, limit: 1, pending: ["http", "sibling"] }, state.handle);
+        for (const [remaining, child] of [[0, 2], [1, 2], [2, 1]]) {
+          step("snapshot", { phase: "budget", trusted: true, remaining, child });
+        }
+        break;
+      case "budget":
+        if (state.remaining <= 0) step("exhausted", fail);
+        else step("exec", { phase: "waiting", limit: Math.min(state.remaining, state.child) }, state.handle);
+        break;
+      case "drain":
+        if (state.pending.includes("http") && !state.retried) {
+          step("retry HTTP", { retried: true }, state.handle);
+        }
+        for (const branch of state.pending) {
+          const pending = state.pending.filter((item) => item !== branch);
+          for (const outcome of ["success", "error", "late"]) {
+            const branchFailed = state.branchFailed || outcome !== "success";
+            const result = { pending, branchFailed };
+            if (pending.length) step(`${branch} ${outcome}`, result, state.handle);
+            else if (branchFailed) step("wait failed", { ...result, ...fail });
+            else step("wait passed", { ...result, phase: "ready", ready: true });
+          }
+        }
+        break;
+      case "waiting":
+        step("wait failed", fail);
+        step("wait passed", { phase: "ready", ready: true });
+        break;
+      case "ready":
+        step("started hook", { phase: "started" });
+        break;
+      case "cleanup":
+        step("stop and remove", { phase: "rejected" }, state.handle);
+        break;
+      default:
+        assert.ok(["started", "rejected"].includes(state.phase), trace);
+    }
+  }
+  for (const event of ["identity mismatch", "custom wait", "unowned", "exhausted", "retry HTTP", "sibling error", "http late", "wait failed", "wait passed", "stop and remove"]) {
+    assert.ok(seen.has(event), event);
+  }
+  console.log(`second readiness: ${queue.size} states, ${edges} transitions`);
+  return [queue.size, edges];
+}
+
+assert.deepEqual(readiness(), [53, 81]);
+
 // Outside the trusted schedule, a different writer can win either check-to-use gap.
 for (const operation of ["POST", "DELETE"]) {
   const raced = mutateTag(operation === "POST" ? "absent" : "ours", operation, true);

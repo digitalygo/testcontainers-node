@@ -35,7 +35,7 @@ import { mapInspectResult } from "../utils/map-inspect-result";
 import { getContainerPort, getProtocol, hasHostBinding, type PortWithOptionalBinding } from "../utils/port";
 import { type ImagePullPolicy, PullPolicy } from "../utils/pull-policy";
 import { type StartedVolume, volumeName } from "../volume/volume";
-import { acceptsNativeWait } from "../wait-strategies/native-wait";
+import { acceptsNativeWait, nativeWait } from "../wait-strategies/native-wait";
 import { selectWaitStrategy } from "../wait-strategies/utils/wait-strategy-selector";
 import { waitForContainer } from "../wait-strategies/wait-for-container";
 import type { WaitStrategy } from "../wait-strategies/wait-strategy";
@@ -290,6 +290,7 @@ export class GenericContainer implements TestContainer {
       await this.containerStarting(mappedInspectResult, false);
     }
 
+    const deadline = this.secondWaitDeadline(client);
     const waitStrategy = await this.selectWaitStrategy(client, inspectResult);
     if (this.startupTimeoutMs !== undefined) {
       waitStrategy.withStartupTimeout(this.startupTimeoutMs);
@@ -307,11 +308,43 @@ export class GenericContainer implements TestContainer {
       this.autoRemove
     );
 
+    if (this.prepareContainerForWait) {
+      await this.prepareContainerForWait(startedContainer, mappedInspectResult);
+      const readiness = await this.secondWaitStrategy(client, container, deadline);
+      await waitForContainer(client, container, readiness, boundPorts);
+    }
+
     if (this.containerStarted) {
       await this.containerStarted(startedContainer, mappedInspectResult, false);
     }
 
     return startedContainer;
+  }
+
+  private secondWaitDeadline(client: ContainerRuntimeClient): number | undefined {
+    if (client.provider === "podman" && this.prepareContainerForWait && this.startupTimeoutMs !== undefined) {
+      return Date.now() + this.startupTimeoutMs;
+    }
+    return undefined;
+  }
+
+  private async secondWaitStrategy(
+    client: ContainerRuntimeClient,
+    container: Container,
+    deadline?: number
+  ): Promise<WaitStrategy> {
+    const current = await client.container.inspect(container);
+    if (current.Id !== container.id) {
+      throw new Error("Container identity changed before readiness check");
+    }
+    const readiness = await this.selectWaitStrategy(client, current);
+    if (client.provider === "podman") {
+      return nativeWait(readiness, deadline);
+    }
+    if (this.startupTimeoutMs !== undefined) {
+      readiness.withStartupTimeout(this.startupTimeoutMs);
+    }
+    return readiness;
   }
 
   private async connectContainerToNetworks(client: ContainerRuntimeClient, container: Container): Promise<void> {
@@ -385,6 +418,8 @@ export class GenericContainer implements TestContainer {
       }
     }
   }
+
+  protected prepareContainerForWait?(container: StartedTestContainer, inspectResult: InspectResult): Promise<void>;
 
   protected containerStarted?(
     container: StartedTestContainer,

@@ -41,6 +41,29 @@ describe("GenericContainer auto cleanup", { concurrent: false }, () => {
     expect(inspectResult.Config.Labels[LABEL_TESTCONTAINERS_SESSION_ID]).toBe("session-id");
   });
 
+  it("gives Docker the full startup timeout after preparation", async () => {
+    mockClient = createMockContainerRuntimeClient().client;
+    const readiness = createNoopWaitStrategy();
+    class Probe extends GenericContainer {
+      protected override async prepareContainerForWait() {
+        vi.setSystemTime(Date.now() + 2000);
+        this.withWaitStrategy(readiness);
+      }
+    }
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await new Probe("alpine")
+        .withAutoCleanup(false)
+        .withWaitStrategy(createNoopWaitStrategy())
+        .withStartupTimeout(1000)
+        .start();
+      expect(readiness.withStartupTimeout).toHaveBeenCalledWith(1000);
+      expect(readiness.waitUntilReady).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("should not register the container with the reaper when auto cleanup is disabled", async () => {
     const { client, inspectResult } = createMockContainerRuntimeClient();
     mockClient = client;
@@ -61,6 +84,7 @@ function createMockContainerRuntimeClient(): {
   inspectResult: ContainerInspectInfo;
 } {
   const inspectResult = {
+    Id: "mock-container-id",
     Config: {
       Hostname: "mock-hostname",
       Labels: {},
