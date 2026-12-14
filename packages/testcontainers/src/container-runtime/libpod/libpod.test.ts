@@ -1316,18 +1316,26 @@ it.each(["success", "disconnect", "timeout"])(
   }
 );
 
+const provisionalId = "e".repeat(64);
+const provisionalReceipt = JSON.stringify({ Id: provisionalId });
+
 it.each([
-  [408, "", "HTTP 408"],
-  [201, "{", "Invalid Podman JSON response"],
-  [201, "{}", "Invalid Podman resource ID"],
-  [201, '{"Id":"short"}', "Invalid Podman resource ID"],
+  [408, "", "HTTP 408", "none"],
+  [201, "{", "Invalid Podman JSON response", "none"],
+  [201, "{}", "Invalid Podman resource ID", "none"],
+  [201, '{"Id":"short"}', "Invalid Podman resource ID", "none"],
+  [201, provisionalReceipt, "Podman create ownership check failed", "404"],
+  [201, provisionalReceipt, "HTTP 503", "503"],
+  [201, provisionalReceipt, "Podman ownership mismatch", "name"],
+  [201, provisionalReceipt, "Podman ownership mismatch", "token"],
+  [201, provisionalReceipt, "Podman ownership mismatch", "id"],
 ] as const)(
-  "locks the exact network through ambiguous attachment across helpers (%i %s)",
+  "locks the exact network through ambiguous attachment across helpers (%i %s %s %s)",
   { timeout: 10000 },
   checkAttachment
 );
 
-async function checkAttachment(status: number, response: string, error: string) {
+async function checkAttachment(status: number, response: string, error: string, readback: string) {
   const name = `probe-${randomUUID()}`;
   const id = "b".repeat(64);
   const events = new EventEmitter();
@@ -1336,6 +1344,8 @@ async function checkAttachment(status: number, response: string, error: string) 
   let container: object | undefined;
   let spec: { name: string; labels: object; Networks: object };
   const lookups: string[] = [];
+  const deletes: string[] = [];
+  const actualId = "c".repeat(64);
   let posts = 0;
   const networkRequest: RequestListener = async (req, res) => {
     calls.push(`${req.method} ${req.url?.split("/libpod/")[1]}`);
@@ -1350,6 +1360,38 @@ async function checkAttachment(status: number, response: string, error: string) 
     }
     return network ? res.end(JSON.stringify(network)) : res.writeHead(404).end();
   };
+  const inspectProvisional: RequestListener = (_, res) => {
+    if (readback === "404" || readback === "503") {
+      return res.writeHead(Number(readback)).end();
+    }
+    return res.end(
+      JSON.stringify({
+        Name: readback === "name" ? "other" : spec.name,
+        Id: readback === "id" ? actualId : provisionalId,
+        Config: { Labels: readback === "token" ? {} : spec.labels },
+      })
+    );
+  };
+  const inspectContainer: RequestListener = async (req, res) => {
+    lookups.push(req.url ?? "");
+    if (req.url?.endsWith(`/${provisionalId}/json`)) {
+      return inspectProvisional(req, res);
+    }
+    const attempt = lookups.length - Number(readback !== "none");
+    if (attempt === 2) {
+      return res.end(JSON.stringify({ Name: spec.name, Id: "d".repeat(64), Config: { Labels: {} } }));
+    }
+    if (attempt === 3) {
+      events.emit("checking");
+      await once(events, "commit");
+      container = { Name: spec.name, Id: actualId, Config: { Labels: spec.labels } };
+    }
+    if (!container) {
+      events.emit("absent");
+      return res.writeHead(404).end();
+    }
+    return res.end(JSON.stringify(container));
+  };
   await serve(
     withInfo(async (req, res) => {
       if (req.url?.includes("/libpod/networks/")) {
@@ -1363,23 +1405,11 @@ async function checkAttachment(status: number, response: string, error: string) 
         return res.writeHead(status).end(response);
       }
       if (req.method === "DELETE") {
+        deletes.push(req.url ?? "");
         container = undefined;
         return res.end("{}");
       }
-      lookups.push(req.url ?? "");
-      if (lookups.length === 2) {
-        return res.end(JSON.stringify({ Name: spec.name, Id: "d".repeat(64), Config: { Labels: {} } }));
-      }
-      if (lookups.length === 3) {
-        events.emit("checking");
-        await once(events, "commit");
-        container = { Name: spec.name, Id: "c".repeat(64), Config: { Labels: spec.labels } };
-      }
-      if (!container) {
-        events.emit("absent");
-        return res.writeHead(404).end();
-      }
-      return res.end(JSON.stringify(container));
+      return inspectContainer(req, res);
     }),
     async (api) => {
       const [owner, borrower] = await helperPair(api);
@@ -1395,7 +1425,12 @@ async function checkAttachment(status: number, response: string, error: string) 
         await expect(remove()).rejects.toThrow("busy");
         events.emit("respond");
         await Promise.race([once(events, "checking"), result]);
-        expect(lookups).toEqual(Array(3).fill(`/v5.4.2/libpod/containers/${spec.name}/json`));
+        const route = "/v5.4.2/libpod/containers";
+        expect(lookups).toEqual([
+          ...(readback === "none" ? [] : [`${route}/${provisionalId}/json`]),
+          ...Array(3).fill(`${route}/${spec.name}/json`),
+        ]);
+        expect(deletes).toEqual([]);
         await expect(remove()).rejects.toThrow("busy");
         expect(calls).toEqual([]);
         events.emit("commit");
@@ -1406,6 +1441,9 @@ async function checkAttachment(status: number, response: string, error: string) 
         expect(calls).toEqual(attempt);
         borrower.close();
         await once(events, "absent");
+        expect(deletes).toEqual([`${route}/${actualId}`]);
+        expect(lookups.slice(-2)).toEqual(Array(2).fill(`${route}/${actualId}/json`));
+        expect(container).toBeUndefined();
         await remove();
         expect(calls).toEqual([...attempt, ...attempt, `GET networks/${id}/json`]);
         expect(network).toBeUndefined();
@@ -1983,38 +2021,43 @@ it("serializes concurrent claims, drains on EOF and never deletes the external v
   );
 });
 
-it("recovers a lost create receipt and retries a per-object removal error without force", async () => {
-  const id = "a".repeat(64);
-  const deletes: string[] = [];
-  let info: object | undefined;
-  await serve(
-    async (req, res) => {
-      if (req.method === "POST") {
-        const spec = (await json(req)) as { labels: Record<string, string> };
-        info = { Id: id, Name: "probe", Config: { Labels: spec.labels } };
-        return res.destroy();
-      }
-      if (req.method === "DELETE") {
-        deletes.push(req.url ?? "");
-        if (deletes.length === 1) {
-          return res.end('[{"Err":"busy"}]');
+it.each([
+  ["disconnect", "Unix socket"],
+  ["inspect conflict", "HTTP 409"],
+])(
+  "recovers a lost create receipt and retries a per-object removal error without force (%s)",
+  async (failure, message) => {
+    const id = "a".repeat(64);
+    const deletes: string[] = [];
+    let info: object | undefined;
+    await serve(
+      async (req, res) => {
+        if (req.method === "POST") {
+          const spec = (await json(req)) as { labels: Record<string, string> };
+          info = { Id: id, Name: "probe", Config: { Labels: spec.labels } };
+          return failure === "disconnect" ? res.destroy() : res.writeHead(201).end(provisionalReceipt);
         }
-        info = undefined;
-        return res.end("[]");
+        if (req.url?.endsWith(`/${provisionalId}/json`)) {
+          return res.writeHead(409).end();
+        }
+        if (req.method === "DELETE") {
+          deletes.push(req.url ?? "");
+          if (deletes.length === 1) {
+            return res.end('[{"Err":"busy"}]');
+          }
+          info = undefined;
+          return res.end("[]");
+        }
+        return info ? res.end(JSON.stringify(info)) : res.writeHead(404).end();
+      },
+      async (api) => {
+        const ownership = new Ownership(api);
+        await expect(ownership.dispatch({ op: "create", kind: "containers", name: "probe", spec: {} })).rejects.toThrow(
+          message
+        );
+        await ownership.cleanup();
+        expect(deletes).toEqual(Array(2).fill(`/v5.4.2/libpod/containers/${id}`));
       }
-      if (info) {
-        res.end(JSON.stringify(info));
-      } else {
-        res.writeHead(404).end();
-      }
-    },
-    async (api) => {
-      const ownership = new Ownership(api);
-      await expect(ownership.dispatch({ op: "create", kind: "containers", name: "probe", spec: {} })).rejects.toThrow(
-        "Unix socket"
-      );
-      await ownership.cleanup();
-      expect(deletes).toEqual(Array(2).fill(`/v5.4.2/libpod/containers/${id}`));
-    }
-  );
-});
+    );
+  }
+);

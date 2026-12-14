@@ -263,29 +263,32 @@ export class Ownership {
     const entry: Reservation = { kind, name, token: randomUUID() };
     const body = { ...spec, name, labels: { ...labels, [owner]: entry.token } };
     this.reservations.add(entry);
-    try {
-      const post = async () => {
-        const text = await this.api.response(`${kind}/create`, { method: "POST", body });
-        try {
-          return resourceId(parseJson<Inspection>(text)?.Id ?? "");
-        } catch (error) {
-          if (shared) {
-            throw new LostResponse((error as Error).message, { cause: error });
-          }
-          throw error;
+    const post = async () => {
+      let text: string;
+      try {
+        text = await this.api.response(`${kind}/create`, { method: "POST", body });
+      } catch (error) {
+        if (error instanceof LibpodError && error.status === 409) {
+          this.reservations.delete(entry);
         }
-      };
-      entry.id = shared ? await this.mutate(entry, "create", post) : await post();
-    } catch (error) {
-      if (error instanceof LibpodError && error.status === 409) {
-        this.reservations.delete(entry);
+        throw error;
       }
-      throw error;
-    }
-    if (!(await this.verify(entry))) {
-      throw new Error("Podman create ownership check failed");
-    }
-    return entry.id;
+      try {
+        const id = resourceId(parseJson<Inspection>(text)?.Id ?? "");
+        const provisional = { ...entry, id };
+        if (!(await this.verify(provisional))) {
+          throw new Error("Podman create ownership check failed");
+        }
+        Object.assign(entry, provisional);
+        return id;
+      } catch (error) {
+        if (shared) {
+          throw new LostResponse((error as Error).message, { cause: error });
+        }
+        throw error;
+      }
+    };
+    return shared ? this.mutate(entry, "create", post) : post();
   }
 
   private async verify(
