@@ -8,15 +8,29 @@ npm install @testcontainers/minio --save-dev
 
 ## Examples
 
-These examples use the following libraries:
+Install the [AWS SDK for JavaScript S3 client](https://www.npmjs.com/package/@aws-sdk/client-s3) for these examples:
 
-- [minio](https://www.npmjs.com/package/minio)
+```bash
+npm install @aws-sdk/client-s3 --save-dev
+```
 
-        npm install minio
+Both examples use these imports and a helper to connect to MinIO:
+
+```typescript
+import { readFile } from "node:fs/promises";
+import { CreateBucketCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { MinioContainer } from "@testcontainers/minio";
+```
+
+<!--codeinclude-->
+[](../../packages/modules/minio/src/minio-container.test.ts) inside_block:minioS3Client
+<!--/codeinclude-->
 
 Choose an image from the [container registry](https://images.chainguard.dev/directory/image/minio/versions) and substitute `IMAGE`.
 
 ### Upload a file
+
+Place `dummy-file.txt` next to the test file.
 
 <!--codeinclude-->
 [](../../packages/modules/minio/src/minio-container.test.ts) inside_block:connectWithDefaultCredentials
