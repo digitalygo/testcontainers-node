@@ -1850,6 +1850,43 @@ describe.each(["networks", "volumes"] as const)("managed %s", (kind) => {
     );
   });
 
+  it("retries a confirmed allocation after a transient cleanup 404", async () => {
+    const calls: string[] = [];
+    let info: object | undefined;
+    await serve(
+      async (req, res) => {
+        calls.push(`${req.method} ${req.url}`);
+        if (req.method === "POST") {
+          info = { ...((await json(req)) as object), ...identity };
+        } else if (req.method === "DELETE") {
+          info = undefined;
+          return res.end("[]");
+        } else if (!info || calls.length === 4) {
+          return res.writeHead(404).end();
+        }
+        res.end(JSON.stringify(info));
+      },
+      async (api) => {
+        const ownership = new Ownership(api);
+        const result = await allocate(kind, (action) => ownership.dispatch(action));
+        await ownership.cleanup();
+        const route = `/v5.4.2/libpod/${kind}`;
+        const byName = `GET ${route}/${result.name}/json`;
+        const byId = `GET ${route}/${result.id}/json`;
+        expect(calls).toEqual([
+          byName,
+          `POST ${route}/create`,
+          byId,
+          byId,
+          byId,
+          ...(network ? [byName] : []),
+          `DELETE ${route}/${result.name}`,
+          byId,
+        ]);
+      }
+    );
+  });
+
   it.each(network ? ["receipt 404", "receipt mismatch", "EOF 404", "EOF mismatch"] : ["receipt timestamp"])(
     "discards an unconfirmed allocation identity after %s",
     async (failure) => {

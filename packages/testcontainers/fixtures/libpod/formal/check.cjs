@@ -5,6 +5,8 @@ const passes = 3;
 const initial = { phase: "idle", object: "absent", reservation: "none" };
 const pending = ({ phase }) => phase !== "idle" && phase !== "settled";
 
+const shared = (kind) => kind === "network" || kind === "volume";
+
 function dispatch(slot, kind, send) {
   switch (slot.phase) {
     case "idle":
@@ -35,12 +37,32 @@ function dispatch(slot, kind, send) {
       send("commit", { phase: "committed", object: committedObject(slot, kind) });
       break;
     case "committed":
-      if (kind === "volume") send("receipt without time", { phase: "received" });
-      send("record receipt", { phase: "received", reservation: slot.retain ? "none" : "pinned" });
+      if (kind === "image") {
+        send("record build", { phase: "received", reservation: slot.retain ? "none" : "pinned" });
+        break;
+      }
+      send("reject invalid receipt", { phase: "settled" });
+      if (shared(kind)) {
+        send("reject receipt owner", { phase: "settled" });
+        send("reject receipt without time", { phase: "settled" });
+        send("wrong receipt timestamp", { phase: "received", candidate: "wrong timestamp" });
+      }
+      if (kind !== "volume") send("wrong receipt id", { phase: "received", candidate: "wrong id" });
+      send("record receipt", { phase: "received", candidate: "actual" });
       break;
     case "received":
-      if (kind === "volume") send("reject inspect time", { phase: "settled" });
-      send("verify create", { phase: "settled", reservation: slot.retain ? "none" : "pinned" });
+      if (kind === "image") {
+        send("verify build", { phase: "settled" });
+        break;
+      }
+      for (const readback of ["404", "unavailable", "mismatch", "actual"]) {
+        const settled = { phase: "settled", candidate: undefined };
+        if (readback === slot.candidate) send("verify create", { ...settled, reservation: "pinned" }, readback);
+        else {
+          const rejected = readback === "actual" ? slot.candidate : undefined;
+          send(`reject readback ${readback}`, { ...settled, rejected }, readback);
+        }
+      }
       break;
   }
 }
@@ -50,27 +72,50 @@ function observations(slot, kind) {
   if (slot.object === "absent" || slot.object === "delayed") return ["404"];
   if (slot.object !== "ours") return ["token"];
   const results = ["match", kind === "image" ? "tag" : "name", "token", "invalid identity"];
-  if (kind === "volume") results.push("missing time", "invalid time");
-  if (slot.reservation === "pinned") results.push(kind === "volume" ? "timestamp" : "id");
-  if (kind === "network") results.push("name resolves elsewhere");
+  if (shared(kind)) {
+    results.push("missing time", "invalid time", "session", "404");
+    if (slot.reservation === "pinned") results.push("timestamp");
+  }
+  if (slot.reservation === "pinned" && kind !== "volume") results.push("id");
   if (kind === "container") results.push("changed after stop");
   return results;
 }
 
 function reclaim(slot, kind, send) {
   if (slot.reservation === "none") return send("skip", {});
+  if (slot.candidate) {
+    const discard = { candidate: undefined, stale: slot.candidate === "wrong id" };
+    send("reject ID 404", discard);
+    send("reject ID mismatch", discard);
+    if (slot.candidate === "actual") send("confirm ID", { candidate: undefined, reservation: "pinned", confirmedId: true });
+    return;
+  }
+  if (slot.confirmedId) {
+    send("reject name resolves elsewhere", { confirmedId: undefined });
+    send("DELETE", { confirmedId: undefined }, { lookup: "match", identity: slot.reservation, force: false });
+    return;
+  }
   send("lookup unavailable", {});
   for (const lookup of observations(slot, kind)) {
     if (lookup === "404") {
-      send("not found", { reservation: slot.reservation === "pinned" ? "none" : slot.reservation });
+      const reservation = !shared(kind) && slot.reservation === "pinned" ? "none" : slot.reservation;
+      if (slot.object === "ours") send("transient 404", { reservation, missed: slot.reservation });
+      else send("not found", { reservation });
       continue;
     }
-    if (!["match", "name resolves elsewhere", "changed after stop"].includes(lookup)) {
+    if (!["match", "changed after stop"].includes(lookup)) {
       send(`reject ${lookup}`, {});
       continue;
     }
+    if (kind === "network") {
+      if (slot.reservation === "name") {
+        send("inspect name", { candidate: "actual" });
+        send("inspect stale name", { candidate: "wrong id" });
+      } else send("verify ID", { confirmedId: true });
+      continue;
+    }
     const pin = { reservation: "pinned" };
-    if (lookup === "name resolves elsewhere" || lookup === "changed after stop") {
+    if (lookup === "changed after stop") {
       send(`reject ${lookup}`, pin);
       continue;
     }
@@ -121,6 +166,32 @@ function explore(child) {
             assert.equal(mutateTag(slots[i].object, action).affected, "absent", path);
           }
         }
+        const before = slots[i];
+        const after = next.slots[i];
+        if (after.candidate || (kinds[i] !== "image" && after.phase === "received")) {
+          assert.ok(after.candidate, path);
+          assert.equal(after.reservation, "name", path);
+        }
+        if (before.phase === "received" && kinds[i] !== "image") {
+          assert.ok(effect.readback, path);
+          assert.equal(action === "verify create", effect.readback === "actual" && before.candidate === "actual", path);
+        }
+        if (action === "verify create" || action === "confirm ID") {
+          assert.equal(before.candidate, "actual", path);
+          assert.equal(before.reservation, "name", path);
+          assert.equal(after.reservation, "pinned", path);
+          assert.ok(!after.candidate, path);
+        }
+        if (action.startsWith("reject ") && (before.candidate || (before.phase === "committed" && kinds[i] !== "image"))) {
+          assert.equal(after.reservation, "name", path);
+          assert.ok(!after.candidate, path);
+        }
+        if (shared(kinds[i]) && ["not found", "transient 404"].includes(action)) {
+          assert.ok(!request, path);
+          assert.equal(after.object, before.object, path);
+          assert.equal(after.reservation, before.reservation, path);
+          if (before.object === "absent" && before.reservation === "pinned") witnesses.add("confirmed absent");
+        }
         if (action === "reject duplicate") {
           assert.deepEqual(next, state, path);
           witnesses.add(action);
@@ -136,6 +207,16 @@ function explore(child) {
           assert.ok(eof && drained && pass > 0, path);
           assert.equal(slots[i].object, "ours", path);
           assert.equal(request.lookup, "match", path);
+          assert.ok(!before.candidate, path);
+          if (kinds[i] === "network") {
+            assert.equal(before.reservation, "pinned", path);
+            assert.ok(before.confirmedId, path);
+          }
+          if (after.object === "absent" && after.reservation === "none") {
+            if (before.stale) witnesses.add("stale name recovery");
+            if (before.rejected) witnesses.add(`${kinds[i]} recovered ${before.rejected}`);
+            if (before.missed === "pinned" && trace.includes(`${child} verify create`)) witnesses.add("confirmed retry");
+          }
           assert.equal(request.identity, "pinned", path);
           assert.notEqual(slots[i].reservation, "none", path);
           assert.ok(!request.force, path);
@@ -171,10 +252,10 @@ function explore(child) {
       slots.forEach((slot, i) => {
         if (slot.phase === "idle" && (!ready || eof)) return;
         if (slot.locked && !eof) step("duplicate tag", {}, { action: "reject duplicate", i });
-        dispatch(slot, kinds[i], (action, patch) => {
+        dispatch(slot, kinds[i], (action, patch, readback) => {
           const after = { ...slot, ...patch };
           if (slot.locked && after.phase === "settled") after.locked = false;
-          step(`${kinds[i]} ${action}`, { slots: slots.with(i, after) }, { action, i });
+          step(`${kinds[i]} ${action}`, { slots: slots.with(i, after) }, { action, i, readback });
         });
       });
       if (eof && drained) {
@@ -207,7 +288,9 @@ function explore(child) {
           { action, i: index, request }
         );
       }
-      if (!request) {
+      if (patch.candidate || patch.confirmedId) {
+        advance(action, patch, { index });
+      } else if (!request) {
         if (action === "skip" || action === "not found" || (action === "reject token" && slot.object === "sibling")) {
           advance(action, patch);
         } else if (!failed) advance(action, patch, { failed: true });
@@ -218,12 +301,24 @@ function explore(child) {
       } else {
         if (!failed) advance("report error", patch, { failed: true });
         const object = kind === "image" ? mutateTag(slot.object, action).binding : "absent";
-        advance("removed and absent", { object, reservation: "none" });
+        if (shared(kind) && !failed) advance("removed but report failed", { ...patch, object }, { failed: true });
+        advance("removed and absent", { ...patch, object, reservation: "none" });
       }
     });
   }
   const required = ["concurrent EOF", "pending POST", "loss after EOF", "retry recovered", "in-use refusal"];
-  if (child === "volume") required.push("reject missing time", "reject invalid time", "reject timestamp");
+  required.push("container recovered wrong id");
+  if (shared(child)) {
+    required.push(
+      "reject missing time", "reject invalid time", "reject timestamp", "reject session",
+      "confirmed retry", "confirmed absent", `${child} recovered wrong timestamp`
+    );
+  }
+  if (child === "network") {
+    required.push(
+      "network recovered wrong id", "reject ID 404", "reject ID mismatch", "reject name resolves elsewhere", "stale name recovery"
+    );
+  }
   if (child === "image") {
     required.push("reject duplicate", "build loss", "opt out", "reject tag", "reject id", "reject token");
   }
@@ -234,9 +329,9 @@ function explore(child) {
   return [queue.size, edges];
 }
 
-assert.deepEqual(explore("network"), [1366, 2654]);
-assert.deepEqual(explore("volume"), [1543, 3110]);
-assert.deepEqual(explore("image"), [1585, 3117]);
+assert.deepEqual(explore("network"), [4902, 10528]);
+assert.deepEqual(explore("volume"), [2822, 6308]);
+assert.deepEqual(explore("image"), [1882, 3979]);
 
 // Two helpers on distinct socket paths, sharing a verified /run/user/<euid>.
 const { localTag } = require("../../../src/container-runtime/libpod/pull.ts");
