@@ -92,21 +92,11 @@ describe("KafkaContainer", { timeout: 240_000 }, () => {
         })
         .start();
 
-      await assertMessageProducedAndConsumed(
-        container,
-        {
-          brokers: [`${container.getHost()}:${container.getMappedPort(9096)}`],
-          ssl: true,
-          sasl: {
-            mechanism: "scram-sha-512",
-            username: "app-user",
-            password: "userPassword",
-          },
-        },
-        {
-          "ssl.ca.location": path.resolve(certificatesDir, "kafka.client.truststore.pem"),
-        }
-      );
+      await assertMessageProducedAndConsumed(container, {
+        bootstrapBrokers: [`${container.getHost()}:${container.getMappedPort(9096)}`],
+        tls: { ca: fs.readFileSync(path.resolve(certificatesDir, "kafka.client.truststore.pem")) },
+        sasl: { mechanism: "SCRAM-SHA-512", username: "app-user", password: "userPassword" },
+      });
       // }
     });
 
@@ -133,21 +123,11 @@ describe("KafkaContainer", { timeout: 240_000 }, () => {
         })
         .start();
 
-      await assertMessageProducedAndConsumed(
-        container,
-        {
-          brokers: [`${container.getHost()}:${container.getMappedPort(9096)}`],
-          ssl: true,
-          sasl: {
-            mechanism: "scram-sha-512",
-            username: "app-user",
-            password: "userPassword",
-          },
-        },
-        {
-          "ssl.ca.location": path.resolve(certificatesDir, "kafka.client.truststore.pem"),
-        }
-      );
+      await assertMessageProducedAndConsumed(container, {
+        bootstrapBrokers: [`${container.getHost()}:${container.getMappedPort(9096)}`],
+        tls: { ca: fs.readFileSync(path.resolve(certificatesDir, "kafka.client.truststore.pem")) },
+        sasl: { mechanism: "SCRAM-SHA-512", username: "app-user", password: "userPassword" },
+      });
     });
 
     it(`should connect within Docker network`, async () => {
@@ -155,6 +135,7 @@ describe("KafkaContainer", { timeout: 240_000 }, () => {
 
       await using _ = await new KafkaContainer(IMAGE)
         .withNetwork(network)
+        .withHostname("kafka")
         .withNetworkAliases("kafka")
         .withSaslSslListener({
           port: 9094,
@@ -191,7 +172,7 @@ describe("KafkaContainer", { timeout: 240_000 }, () => {
               security.protocol=SASL_SSL
               ssl.truststore.location=/truststore.pem
               ssl.truststore.type=PEM
-              ssl.endpoint.identification.algorithm=
+              ssl.endpoint.identification.algorithm=https
               sasl.mechanism=SCRAM-SHA-512
               sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required \\
                 username="app-user" \\

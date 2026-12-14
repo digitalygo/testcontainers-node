@@ -34,6 +34,6 @@
     "testcontainers": "^12.2.2"
   },
   "devDependencies": {
-    "@confluentinc/kafka-javascript": "^1.11.0"
+    "@platformatic/kafka": "^2.21.0"
   }
 }
