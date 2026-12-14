@@ -1,6 +1,4 @@
-import { promises as fs } from "node:fs";
 import type { Readable } from "node:stream";
-import archiver from "archiver";
 import AsyncLock from "async-lock";
 import type { Container, ContainerCreateOptions, ContainerInspectInfo, HostConfig } from "dockerode";
 import { containerLog, hash, log, toNanos } from "../common";
@@ -44,6 +42,7 @@ import { GenericContainerBuilder } from "./generic-container-builder";
 import { inspectContainerUntilPortsExposed } from "./inspect-container-util-ports-exposed";
 // biome-ignore lint/suspicious/noImportCycles: Ryuk and sshd run as GenericContainers; only dereferenced at runtime
 import { StartedGenericContainer } from "./started-generic-container";
+import { uploadArchive } from "./upload-archive";
 
 const reusableContainerCreationLock = new AsyncLock();
 
@@ -371,38 +370,15 @@ export class GenericContainer implements TestContainer {
 
   private async copyToCreatedContainer(client: ContainerRuntimeClient, container: Container): Promise<void> {
     if (this.filesToCopy.length > 0 || this.directoriesToCopy.length > 0 || this.contentsToCopy.length > 0) {
-      const archive = await this.createArchiveToCopyToContainer();
-      await Promise.all([
-        archive.finalize(),
-        client.container.putArchive(container, archive, "/", this.copyToContainerOptions),
-      ]);
+      await uploadArchive(
+        { files: this.filesToCopy, directories: this.directoriesToCopy, contents: this.contentsToCopy },
+        (archive) => client.container.putArchive(container, archive, "/", this.copyToContainerOptions)
+      );
     }
 
     for (const archive of this.archivesToCopy) {
       await client.container.putArchive(container, archive.tar, archive.target, this.copyToContainerOptions);
     }
-  }
-
-  private async createArchiveToCopyToContainer(): Promise<archiver.Archiver> {
-    const tar = archiver("tar");
-    const filesToCopyWithStats = await Promise.all(
-      this.filesToCopy.map(async (fileToCopy) => ({
-        ...fileToCopy,
-        stats: await fs.stat(fileToCopy.source),
-      }))
-    );
-
-    for (const { source, target, mode, stats } of filesToCopyWithStats) {
-      tar.file(source, { name: target, mode, stats });
-    }
-    for (const { source, target, mode } of this.directoriesToCopy) {
-      tar.directory(source, target, { mode });
-    }
-    for (const { content, target, mode } of this.contentsToCopy) {
-      tar.append(content, { name: target, mode });
-    }
-
-    return tar;
   }
 
   private async consumeContainerLogs(client: ContainerRuntimeClient, container: Container): Promise<void> {
