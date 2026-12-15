@@ -43,8 +43,8 @@ export async function podmanClient(): Promise<ContainerRuntimeClient> {
     image: new LibpodImageClient(api, undefined, session),
     network: {
       getById: (id) => ({ id: resourceId(id) }) as Network,
-      async createManaged(labels) {
-        const { id, name } = await allocate("networks", (action) => session().run(action), labels);
+      async createManaged(labels, signal) {
+        const { id, name } = await allocate("networks", (action) => session().run(action), labels, signal);
         return { network: owned(id), name };
       },
       async create(opts) {

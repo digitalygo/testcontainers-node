@@ -1,6 +1,9 @@
 export { IntervalRetry, log, RandomUuid, Retry, randomUuid, Uuid } from "./common";
 export { ContainerRuntimeClient, getContainerRuntimeClient, ImageName } from "./container-runtime";
-export { DockerComposeEnvironment } from "./docker-compose-environment/docker-compose-environment";
+export {
+  type ComposeUpOptions,
+  DockerComposeEnvironment,
+} from "./docker-compose-environment/docker-compose-environment";
 export { DownedDockerComposeEnvironment } from "./docker-compose-environment/downed-docker-compose-environment";
 export { StartedDockerComposeEnvironment } from "./docker-compose-environment/started-docker-compose-environment";
 export { StoppedDockerComposeEnvironment } from "./docker-compose-environment/stopped-docker-compose-environment";

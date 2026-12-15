@@ -569,7 +569,9 @@ describe("native public adapter", { concurrent: false }, () => {
         expect(await getContainerRuntimeClient()).toBe(client);
         await expect(getReaper(client)).rejects.toThrow("Ryuk is unsupported");
         await expect(TestContainers.exposeHostPorts(8080)).rejects.toThrow("forwarding is unsupported");
-        await expect(new DockerComposeEnvironment(dir, "compose.yml").up()).rejects.toThrow("Compose is unsupported");
+        await expect(new DockerComposeEnvironment(dir, "compose.yml").withBuild().up()).rejects.toThrow(
+          "Unsupported native Podman Compose options"
+        );
         const { LogWaitStrategy } = await import("../../wait-strategies/log-wait-strategy.js");
         class CustomWait extends LogWaitStrategy {}
         const custom = new CustomWait("ok", 1);
@@ -594,6 +596,410 @@ describe("native public adapter", { concurrent: false }, () => {
       }
     );
   });
+
+  async function composeRoutes() {
+    const path = await mkdtemp(join(dir, "compose-"));
+    await writeFile(
+      join(path, "compose.yml"),
+      `services:
+  db:
+    image: localhost/db:test
+    volumes: ["data:/data"]
+  web:
+    image: localhost/web:test
+    command: [serve, --debug]
+    environment: { MODE: "a=b" }
+    networks: { default: { aliases: [frontend] } }
+    ports: [{target: 8080, host_ip: 127.0.0.1}]
+    volumes: ["data:/data:ro", "log:/log"]
+volumes: { data: {}, log: {} }
+`
+    );
+    const trace: string[] = [];
+    const deletes: string[] = [];
+    const specs: { name: string; labels: Record<string, string> }[] = [];
+    const volumes: { Name: string; CreatedAt: string }[] = [];
+    const networks: string[] = [];
+    const live = new Map<string, { name: string; info: object; id: string }>();
+    const bindings = [{ HostIp: "127.0.0.1", HostPort: "40999" }];
+    const state = { missing: false, failWait: false, refuse: "", refusalStatus: 409, hold: "", bindings };
+    const events = new EventEmitter();
+    const record = (step: string) => {
+      trace.push(step);
+      if (state.hold === step) {
+        state.hold = "";
+        events.emit("pending");
+        return once(events, "release");
+      }
+    };
+    const handle = withInfo((req, res) => {
+      const route = req.url?.split("/libpod/")[1] ?? "";
+      const [kind, key, op] = route.split("?")[0].split("/");
+      if (req.method === "GET") {
+        return lookup(route, key, res);
+      }
+      if (key === "create" && req.method === "POST") {
+        return create(kind, req, res);
+      }
+      const resource = live.get(key);
+      if (!resource) {
+        record(`unexpected ${req.method} ${route}`);
+        return res.writeHead(404).end();
+      }
+      return mutate(resource.name, route, key, req.method === "DELETE" ? "remove" : op, res);
+    });
+    function lookup(route: string, key: string, res: Parameters<RequestListener>[1]) {
+      if (route.endsWith("/exists")) {
+        record(`cache ${route.split("/")[2]}`);
+        return res.writeHead(state.missing && route.includes("web:") ? 404 : 204).end();
+      }
+      const resource = live.get(key) ?? Array.from(live.values()).find((item) => item.id === key);
+      return resource ? res.end(JSON.stringify(resource.info)) : res.writeHead(404).end();
+    }
+    async function create(kind: string, req: Parameters<RequestListener>[0], res: Parameters<RequestListener>[1]) {
+      const body = (await json(req)) as { name: string; Name: string; labels: Record<string, string> };
+      const timestamp = new Date().toISOString();
+      const identity = (live.size + 1).toString(16).padStart(64, "0");
+      if (kind === "networks") {
+        const info = { ...body, id: identity, created: timestamp };
+        networks.push(body.name);
+        live.set(body.name, { name: "bridge", info, id: identity });
+        record("create bridge");
+        return res.end(JSON.stringify(info));
+      }
+      if (kind === "volumes") {
+        const info = { ...body, CreatedAt: timestamp };
+        volumes.push(info);
+        const name = `volume${volumes.length}`;
+        live.set(body.Name, { name, info, id: body.Name });
+        record(`create ${name}`);
+        return res.end(JSON.stringify(info));
+      }
+      const name = body.labels["com.docker.compose.service"];
+      const Ports = name === "web" ? { "8080/tcp": state.bindings } : {};
+      const info = {
+        Id: identity,
+        Name: body.name,
+        Config: { Labels: body.labels },
+        State: { Running: true },
+        NetworkSettings: { Ports },
+      };
+      specs.push(body);
+      live.set(identity, { name, info, id: identity });
+      await record(`create ${name}`);
+      return res.end(JSON.stringify({ Id: identity }));
+    }
+    async function mutate(name: string, route: string, key: string, op: string, res: Parameters<RequestListener>[1]) {
+      const step = `${op} ${name}`;
+      await record(step);
+      if (state.refuse === step) {
+        state.refuse = "";
+        return res.writeHead(state.refusalStatus).end();
+      }
+      if (op === "remove") {
+        deletes.push(route);
+        live.delete(key);
+        return res.end("[]");
+      }
+      if (op === "wait") {
+        return res.end(state.failWait && name === "web" ? "23" : "0");
+      }
+      return res.writeHead(204).end();
+    }
+    return { path, handle, state, trace, specs, volumes, networks, live, deletes, events };
+  }
+
+  it("rejects native Compose preflight errors and a late cache miss without mutations", async () => {
+    const { path, handle, state, trace } = await composeRoutes();
+    await withProvider(handle, async ({ DockerComposeEnvironment, Wait, PullPolicy }) => {
+      const compose = () => new DockerComposeEnvironment(path, "compose.yml");
+      const altered = Wait.forOneShotStartup();
+      altered.waitUntilReady = vi.fn();
+      for (const invalid of [
+        compose().withBuild(),
+        compose().withProfiles("debug"),
+        compose().withNoRecreate(),
+        compose().withAutoCleanup(false),
+        compose().withEnvironment({ A: "x" }),
+        compose().withEnvironmentFile(".env"),
+        compose().withClientOptions({ commandOptions: [] }),
+        compose().withPullPolicy(PullPolicy.alwaysPull()),
+        compose().withPullPolicy({ shouldPull: () => true }),
+        compose().withWaitStrategy("web", Wait.forOneShotStartup()),
+        compose().withDefaultWaitStrategy(altered),
+        compose().withWaitStrategy("web-1", Wait.forAll([altered])),
+        compose().withStartupTimeout(0),
+      ]) {
+        await expect(invalid.up()).rejects.toThrow();
+      }
+      await expect(compose().up(undefined, { signal: AbortSignal.abort() })).rejects.toThrow();
+      expect(trace).toEqual([]);
+      state.missing = true;
+      await expect(compose().up()).rejects.toThrow("not cached");
+      expect(trace).toEqual(["cache db:test", "cache web:test"]);
+    });
+  });
+
+  it("rejects invalid native Compose wait limits before allocation", async () => {
+    const { path, handle, trace } = await composeRoutes();
+    await withProvider(handle, async ({ DockerComposeEnvironment, Wait }) => {
+      const compose = () => new DockerComposeEnvironment(path, "compose.yml");
+      for (const limit of [-1, 0, NaN, Infinity, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+        const leaf = Wait.forOneShotStartup().withStartupTimeout(limit);
+        const nested = Wait.forAll([Wait.forAll([Wait.forOneShotStartup()]).withDeadline(limit)]);
+        await expect(compose().withWaitStrategy("web-1", leaf).up()).rejects.toThrow();
+        await expect(compose().withDefaultWaitStrategy(nested).up()).rejects.toThrow();
+        expect(trace).toEqual([]);
+      }
+    });
+  });
+
+  const startup = [
+    "cache db:test",
+    "cache web:test",
+    "create bridge",
+    "create volume1",
+    "create volume2",
+    "create db",
+    "start db",
+    "wait db",
+    "create web",
+    "start web",
+    "wait web",
+  ];
+  const rollback = [
+    "stop web",
+    "remove web",
+    "stop db",
+    "remove db",
+    "remove volume2",
+    "remove volume1",
+    "remove bridge",
+  ];
+
+  it("isolates native Compose sessions with identical project names and serializes stop and down", async () => {
+    const { path, handle, trace, specs, networks, volumes, deletes, live, state, events } = await composeRoutes();
+    await withProvider(handle, async ({ DockerComposeEnvironment, Wait, PullPolicy }) => {
+      const compose = new DockerComposeEnvironment(path, "compose.yml")
+        .withProjectName("same")
+        .withPullPolicy(PullPolicy.neverPull())
+        .withDefaultWaitStrategy(Wait.forOneShotStartup())
+        .withStartupTimeout(5000);
+      const first = await compose.up();
+      expect(trace).toEqual(startup);
+      const web = first.getContainer("web-1");
+      expect(web.getName()).toBe("web-1");
+      expect(web.getMappedPort(8080)).toBe(40999);
+      expect(() => first.getContainer("constructor")).toThrow();
+      expect(specs[1]).toMatchObject({
+        command: ["serve", "--debug"],
+        env: { MODE: "a=b" },
+        labels: { "com.docker.compose.project": "same" },
+        Networks: { [networks[0]]: { aliases: ["web", "frontend"] } },
+        volumes: [
+          { Name: volumes[0].Name, Dest: "/data", Options: ["ro"] },
+          { Name: volumes[1].Name, Dest: "/log", Options: ["rw"] },
+        ],
+        portmappings: [{ container_port: 8080, host_port: 0, host_ip: "127.0.0.1", protocol: "tcp", range: 1 }],
+      });
+      const second = await compose.up(["db"]);
+      expect(specs[0].name).not.toBe(specs[2].name);
+      expect(specs[0]).toMatchObject({
+        Networks: { [networks[0]]: { aliases: ["db"] } },
+        volumes: [{ Name: volumes[0].Name }],
+      });
+      expect(networks[0]).not.toBe(networks[1]);
+      expect(volumes[0].Name).not.toBe(volumes[2].Name);
+      expect(() => second.getContainer("web-1")).toThrow();
+      trace.length = 0;
+      state.refuse = "stop db";
+      await expect(first.stop()).rejects.toThrow("409");
+      const stopped = await first.stop();
+      await Promise.all([stopped.down({ removeVolumes: false }), first.down({ removeVolumes: false })]);
+      expect(trace).toEqual(["stop web", "stop db", "stop db", "remove web", "remove db", "remove bridge"]);
+      expect(live.size).toBe(5);
+      const created = volumes[1].CreatedAt;
+      volumes[1].CreatedAt = "2020-01-01T00:00:00Z";
+      await expect(first.down()).rejects.toThrow("ownership mismatch");
+      volumes[1].CreatedAt = created;
+      state.hold = "remove volume1";
+      state.refuse = state.hold;
+      const pending = once(events, "pending");
+      const removing = expect(first.down()).rejects.toThrow("409");
+      await pending;
+      const queued = stopped.down();
+      events.emit("release");
+      await Promise.all([removing, queued]);
+      await first.down();
+      expect(trace.slice(-3)).toEqual(["remove volume2", "remove volume1", "remove volume1"]);
+      expect(deletes).toEqual([
+        `containers/${web.getId()}`,
+        `containers/${first.getContainer("db-1").getId()}`,
+        `networks/${networks[0]}`,
+        `volumes/${volumes[1].Name}`,
+        `volumes/${volumes[0].Name}`,
+      ]);
+      expect(live.has(second.getContainer("db-1").getId())).toBe(true);
+      await second.down();
+      expect(live.size).toBe(0);
+    });
+  });
+
+  it("finishes native Compose teardown after a service removes itself", async () => {
+    const { path, handle, trace, live } = await composeRoutes();
+    await withProvider(handle, async ({ DockerComposeEnvironment, Wait }) => {
+      const started = await new DockerComposeEnvironment(path, "compose.yml")
+        .withDefaultWaitStrategy(Wait.forOneShotStartup())
+        .up();
+      const web = started.getContainer("web-1");
+      await web.stop({ remove: true });
+      expect(live.has(web.getId())).toBe(false);
+      await started.down();
+      expect(trace).toEqual([...startup, ...rollback]);
+      expect(live.size).toBe(0);
+    });
+  });
+
+  it("retries native Compose service removal after a 404 without repeating the acknowledged stop", async () => {
+    const { path, handle, trace, live, state } = await composeRoutes();
+    await withProvider(handle, async ({ DockerComposeEnvironment, Wait }) => {
+      const started = await new DockerComposeEnvironment(path, "compose.yml")
+        .withDefaultWaitStrategy(Wait.forOneShotStartup())
+        .up();
+      const web = started.getContainer("web-1");
+      state.refuse = "remove web";
+      state.refusalStatus = 404;
+      await expect(web.stop({ remove: true })).rejects.toThrow("404");
+      expect(live.has(web.getId())).toBe(true);
+      await started.down();
+      expect(trace).toEqual([...startup, "stop web", "remove web", ...rollback.slice(1)]);
+      expect(live.size).toBe(0);
+    });
+  });
+
+  it.each(["success", "wait failure"])("stops a restarted native Compose service after %s", async (scenario) => {
+    const { path, handle, trace, live, state } = await composeRoutes();
+    await withProvider(handle, async ({ DockerComposeEnvironment, Wait }) => {
+      const started = await new DockerComposeEnvironment(path, "compose.yml")
+        .withDefaultWaitStrategy(Wait.forOneShotStartup())
+        .up();
+      const web = started.getContainer("web-1");
+      const stopped = await started.stop();
+      state.bindings[0].HostPort = "41000";
+      state.failWait = scenario === "wait failure";
+      if (state.failWait) {
+        await expect(web.restart()).rejects.toThrow("exit code 23");
+      } else {
+        await web.restart();
+        expect(web.getMappedPort(8080)).toBe(41000);
+      }
+      await stopped.down();
+      expect(trace).toEqual([
+        ...startup,
+        "stop web",
+        "stop db",
+        "restart web",
+        "wait web",
+        "stop web",
+        "remove web",
+        ...rollback.slice(3),
+      ]);
+      expect(live.size).toBe(0);
+    });
+  });
+
+  it.each([
+    [{ HostIp: "0.0.0.0", HostPort: "40999" }],
+    [{ HostIp: "", HostPort: "40999" }],
+    [{ HostIp: "127.0.0.1", HostPort: "65536" }],
+    [{ HostIp: "127.0.0.1", HostPort: "40999x" }],
+    [
+      { HostIp: "127.0.0.1", HostPort: "40999" },
+      { HostIp: "::", HostPort: "40999" },
+    ],
+  ])("rejects unsafe native Compose port bindings %j before readiness", async (...bindings) => {
+    const { path, handle, trace, live, state } = await composeRoutes();
+    state.bindings = bindings;
+    await withProvider(handle, async ({ DockerComposeEnvironment, Wait }) => {
+      const compose = new DockerComposeEnvironment(path, "compose.yml").withDefaultWaitStrategy(
+        Wait.forOneShotStartup()
+      );
+      await expect(compose.up()).rejects.toThrow("port binding");
+      expect(trace).toEqual([...startup.slice(0, -1), ...rollback]);
+      expect(live.size).toBe(0);
+    });
+  });
+
+  it("retains native Compose volumes until helper EOF when down opts out", async () => {
+    const { path, handle, trace, live, volumes } = await composeRoutes();
+    const events = new EventEmitter();
+    const observe: RequestListener = (req, res) => {
+      if (req.url?.endsWith(`/volumes/${volumes[0]?.Name}/json`) && live.size === 0) {
+        res.on("finish", () => events.emit("absent"));
+      }
+      return handle(req, res);
+    };
+    await withProvider(observe, async ({ DockerComposeEnvironment }, close) => {
+      const started = await new DockerComposeEnvironment(path, "compose.yml").up(["db"]);
+      await started.down({ removeVolumes: false });
+      expect(trace).toEqual([
+        "cache db:test",
+        "create bridge",
+        "create volume1",
+        "create db",
+        "start db",
+        "stop db",
+        "remove db",
+        "remove bridge",
+      ]);
+      expect([...live.keys()]).toEqual([volumes[0].Name]);
+      const removed = once(events, "absent");
+      close();
+      await removed;
+      expect(trace.at(-1)).toBe("remove volume1");
+      expect(live.size).toBe(0);
+    });
+  });
+
+  it.each(["wait failure", "cancel create", "cancel wait", "rollback refusal"])(
+    "drains native Compose startup and rolls back after %s",
+    async (scenario) => {
+      const { path, handle, state, trace, live, events } = await composeRoutes();
+      const hold = scenario === "cancel create" ? "create web" : "wait web";
+      const expected =
+        scenario === "cancel create" ? [...startup.slice(0, -2), ...rollback.slice(1)] : [...startup, ...rollback];
+      state.failWait = !scenario.startsWith("cancel");
+      const reason = state.failWait ? "exit code 23" : "cancelled";
+      await withProvider(handle, async ({ DockerComposeEnvironment, Wait }) => {
+        const controller = new AbortController();
+        const compose = new DockerComposeEnvironment(path, "compose.yml")
+          .withDefaultWaitStrategy(Wait.forOneShotStartup())
+          .withWaitStrategy("web-1", Wait.forOneShotStartup());
+        if (scenario === "rollback refusal") {
+          state.refuse = "remove web";
+          const error = await compose.up().catch((failure) => failure);
+          expect(error).toBeInstanceOf(AggregateError);
+          expect(error.cause.message).toMatch(/exit code 23/);
+          expect(error.errors[1].message).toMatch(/409/);
+          await error.down();
+          expect(trace).toEqual([...startup, "stop web", "remove web", ...rollback.slice(1)]);
+        } else {
+          state.hold = hold;
+          const pending = once(events, "pending");
+          const starting = compose.up(undefined, { signal: controller.signal });
+          await pending;
+          if (!state.failWait) {
+            controller.abort(new Error("cancelled"));
+          }
+          expect(trace.at(-1)).toBe(hold);
+          events.emit("release");
+          await expect(starting).rejects.toThrow(reason);
+          expect(trace).toEqual(expected);
+        }
+        expect(live.size).toBe(0);
+      });
+    }
+  );
 
   it("rejects native context aliases before sending a build", async () => {
     const context = await mkdtemp(join(dir, "context-"));

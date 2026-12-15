@@ -40,6 +40,14 @@ Live verification of `Wait.forHealthCheck()` was mixed. A shell health check pas
 - Pulling and building images with private registry credentials
 - Other `Wait.forAll()` combinations of supported built-in strategies
 
+#### Native Compose (narrow subset)
+
+`DockerComposeEnvironment` supports a narrow native Compose subset when `TESTCONTAINERS_PROVIDER=podman` is set, confirmed on local rootless Podman `5.4.2`. It is not a full Docker Compose implementation.
+
+- Uses locally cached images only (no pulls or builds), a single relative YAML file without `$` interpolation, a managed default bridge network with optional `aliases`, explicit dynamic loopback TCP ports (`127.0.0.1`), and `ro` or `rw` managed named volumes (external references are rejected and never touched).
+- Each `up()` allocates distinct managed resources even when `withProjectName()` matches another instance, retains volumes after `down({ removeVolumes: false })` until a later `down()` or process/session EOF, and supports cooperative cancellation via `up(services, { signal })` where in-flight operations settle before rollback.
+- See [Compose: Native rootless Podman](features/compose.md#native-rootless-podman) for the full list of supported primitives, pre-allocation checks, and caveats.
+
 #### Share a managed volume
 
 With native Podman, start a `Volume` and pass the same handle to each container. Mounts default to `rw`. The SDK chooses the network and volume names and cleans up the volume when the session ends. No volume is added unless you request one. The managed volume API is unavailable in Docker mode.
@@ -72,7 +80,7 @@ Use `withNetworkMode(name)` to join an existing network. `new Network(customUuid
 
 #### Unsupported options and operations
 
-- `DockerComposeEnvironment` (Compose): native mode rejects `up()` rather than falling back to Docker. Use Docker mode for Compose project startup, service discovery and teardown.
+- Full Docker Compose parity: native Compose supports only a narrow YAML and builder subset (no `build`, `depends_on`, `profiles`, `.env` files, host bind mounts, or external networks/volumes). Use Docker mode when you need full Docker Compose features.
 - `commit()` on started containers
 - Container reuse (`withReuse()`), cleanup opt-out, and `TestContainers.exposeHostPorts()`
 - BuildKit (`version: "2"`) and `platform` selection on image builds, image pulls, or containers

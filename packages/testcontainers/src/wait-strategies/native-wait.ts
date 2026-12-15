@@ -38,7 +38,7 @@ class NativeReadinessWait extends AbstractWaitStrategy {
 
   public async waitUntilReady(...args: Parameters<WaitStrategy["waitUntilReady"]>): Promise<void> {
     const start = Date.now();
-    const remaining = this.deadline - start;
+    const remaining = Math.min(this.deadline - start, this.isStartupTimeoutSet() ? this.getStartupTimeout() : Infinity);
     if (!(remaining > 0) || this.branches.some(({ limit }) => !(limit > 0))) {
       throw new Error("Startup timeout exhausted before readiness check");
     }
@@ -58,9 +58,13 @@ class NativeReadinessWait extends AbstractWaitStrategy {
 }
 
 // Snapshot the entire selection before any branch receives the owned handle.
-export function nativeWait(strategy: WaitStrategy, deadline = Infinity): WaitStrategy {
+export function nativeWait(
+  strategy: WaitStrategy,
+  deadline = Infinity,
+  validateLimit?: (limit: number) => void
+): WaitStrategy {
   const branches: Branch[] = [];
-  snapshot(strategy, Infinity, new Set(), branches);
+  snapshot(strategy, Infinity, new Set(), branches, validateLimit);
   return new NativeReadinessWait(branches, deadline);
 }
 
@@ -81,12 +85,20 @@ function validatedFields(strategy: WaitStrategy, ancestors: Set<WaitStrategy>) {
   return { prototype, fields };
 }
 
-function snapshot(strategy: WaitStrategy, limit: number, ancestors: Set<WaitStrategy>, branches: Branch[]): void {
+function snapshot(
+  strategy: WaitStrategy,
+  limit: number,
+  ancestors: Set<WaitStrategy>,
+  branches: Branch[],
+  validateLimit?: (limit: number) => void
+): void {
   const { prototype, fields } = validatedFields(strategy, ancestors);
   if (prototype !== CompositeWaitStrategy.prototype) {
     const wait: WaitStrategy = Object.create(prototype, fields);
     if (wait.isStartupTimeoutSet()) {
-      limit = Math.min(limit, wait.getStartupTimeout());
+      const timeout = wait.getStartupTimeout();
+      validateLimit?.(timeout);
+      limit = Math.min(limit, timeout);
     }
     branches.push({ wait: wait instanceof HostPortWaitStrategy ? new HostPortWaitStrategy(true) : wait, limit });
     return;
@@ -95,14 +107,18 @@ function snapshot(strategy: WaitStrategy, limit: number, ancestors: Set<WaitStra
   if (!Array.isArray(children) || isProxy(children)) {
     unsupported("Custom Dockerode waits");
   }
-  const childLimit = Math.min(limit, fields.deadline?.value ?? Infinity);
+  const deadline = fields.deadline?.value;
+  if (deadline !== undefined) {
+    validateLimit?.(deadline);
+  }
+  const childLimit = Math.min(limit, deadline ?? Infinity);
   ancestors.add(strategy);
   for (let index = 0; index < children.length; index++) {
     const child = Object.getOwnPropertyDescriptor(children, index);
     if (!child || !("value" in child)) {
       unsupported("Custom Dockerode waits");
     }
-    snapshot(child.value, childLimit, ancestors, branches);
+    snapshot(child.value, childLimit, ancestors, branches, validateLimit);
   }
   ancestors.delete(strategy);
 }

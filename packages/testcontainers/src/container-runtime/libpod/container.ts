@@ -74,21 +74,35 @@ export class LibpodContainerClient implements ContainerClient {
   }
 
   async createVolume(): Promise<string> {
-    return (await allocate("volumes", (action) => this.session().run(action))).name;
+    return (await this.createManagedVolume()).name;
+  }
+
+  async createManagedVolume(labels?: Record<string, string>, signal?: AbortSignal) {
+    const session = this.session();
+    const { name, id } = await allocate("volumes", (action) => session.run(action), labels, signal);
+    return {
+      name,
+      async remove() {
+        await session.run({ op: "remove", kind: "volumes", id });
+      },
+    };
   }
 
   async create(opts: ContainerCreateOptions, managedVolumes?: string[]): Promise<Container> {
     const { name, volumes, mounts } = this.mounts(opts);
     const host = opts.HostConfig ?? {};
-    const portmappings = Object.entries<{ HostPort: string }[]>(host.PortBindings ?? {}).flatMap(([key, bindings]) => {
-      const [port, protocol] = key.split("/");
-      return bindings.map((binding) => ({
-        container_port: Number(port),
-        host_port: Number(binding.HostPort),
-        protocol,
-        range: 1,
-      }));
-    });
+    const portmappings = Object.entries<{ HostPort: string; HostIp?: string }[]>(host.PortBindings ?? {}).flatMap(
+      ([key, bindings]) => {
+        const [port, protocol] = key.split("/");
+        return bindings.map((binding) => ({
+          container_port: Number(port),
+          host_port: Number(binding.HostPort),
+          ...(binding.HostIp === undefined ? {} : { host_ip: binding.HostIp }),
+          protocol,
+          range: 1,
+        }));
+      }
+    );
     const env = Object.fromEntries(
       (opts.Env ?? []).map((pair) => {
         const index = pair.indexOf("=");

@@ -18,9 +18,11 @@ function ulid(): string {
 export async function allocate(
   kind: "networks" | "volumes",
   run: (action: Action) => Promise<string>,
-  labels?: Record<string, string>
+  labels?: Record<string, string>,
+  signal?: AbortSignal
 ) {
   for (let attempt = 0; attempt < 3; attempt++) {
+    signal?.throwIfAborted();
     const name = `tc-${ulid()}`;
     const id = await run({ op: "allocate", kind, name, labels });
     if (id) {

@@ -36,6 +36,7 @@ export type Action =
       spec: Record<string, unknown> & { volumes?: { Name: string }[] };
       labels?: Labels;
     }
+  | { op: "remove"; kind: "volumes"; id: string }
   | { op: "remove" | "start" | "stop" | "restart"; kind: "containers" | "networks"; id: string; timeout?: number };
 
 const owner = "org.testcontainers.libpod.owner";
@@ -87,7 +88,7 @@ export class Ownership {
     const key =
       action.op === "build" || action.op === "pull"
         ? `images/${action.op === "build" ? buildTag(action.name) : action.name}`
-        : `${action.kind}/${"name" in action ? resourceName(action.name) : resourceId(action.id)}`;
+        : `${action.kind}/${"name" in action ? resourceName(action.name) : action.kind === "volumes" ? resourceName(action.id) : resourceId(action.id)}`;
     if (action.op === "build" && this.pending.has(key)) {
       throw new Error("Podman image build already in progress");
     }
@@ -131,7 +132,7 @@ export class Ownership {
       });
     }
     const entry = [...this.reservations].find(({ kind, id }) => kind === action.kind && id === action.id);
-    const locks = entry?.kind === "networks" ? [`networks/${entry.name}`] : [];
+    const locks = entry?.kind === "networks" || entry?.kind === "volumes" ? [`${entry.kind}/${entry.name}`] : [];
     return withNames(locks, async () => {
       if (!entry || !(await this.verify(entry))) {
         throw new Error("Podman ownership check failed");

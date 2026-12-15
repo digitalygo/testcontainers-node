@@ -15,7 +15,10 @@ import { type ImagePullPolicy, PullPolicy } from "../utils/pull-policy";
 import { selectWaitStrategy } from "../wait-strategies/utils/wait-strategy-selector";
 import { waitForContainer } from "../wait-strategies/wait-for-container";
 import type { WaitStrategy } from "../wait-strategies/wait-strategy";
+import { NativeComposeEnvironment } from "./native-compose-environment";
 import { StartedDockerComposeEnvironment } from "./started-docker-compose-environment";
+
+export type ComposeUpOptions = { signal?: AbortSignal };
 
 export class DockerComposeEnvironment {
   private readonly composeFilePath: string;
@@ -31,7 +34,7 @@ export class DockerComposeEnvironment {
   private environment: Environment = {};
   private pullPolicy: ImagePullPolicy = PullPolicy.defaultPolicy();
   private defaultWaitStrategy: WaitStrategy | undefined;
-  private readonly waitStrategy: { [containerName: string]: WaitStrategy } = {};
+  private readonly waitStrategy: { [containerName: string]: WaitStrategy } = Object.create(null);
   private startupTimeoutMs?: number;
   private clientOptions: Partial<ComposeOptions> = {};
 
@@ -103,12 +106,18 @@ export class DockerComposeEnvironment {
     return this;
   }
 
-  public async up(services?: Array<string>): Promise<StartedDockerComposeEnvironment> {
+  public async up(
+    services?: Array<string>,
+    { signal }: ComposeUpOptions = {}
+  ): Promise<StartedDockerComposeEnvironment> {
     const projectName = this.getProjectName();
     log.info(`Starting DockerCompose environment "${projectName}"...`);
     const client = await getContainerRuntimeClient();
     if (client.provider === "podman") {
-      throw new Error("Compose is unsupported with native Podman");
+      return this.upNative(client, projectName, services, signal);
+    }
+    if (signal !== undefined) {
+      throw new Error("Compose cancellation is only supported with native Podman");
     }
     if (this.autoCleanup) {
       const reaper = await getReaper(client);
@@ -154,6 +163,41 @@ export class DockerComposeEnvironment {
       composeOptions,
       environment: this.environment,
     });
+  }
+
+  private async upNative(
+    client: ContainerRuntimeClient,
+    projectName: string,
+    services?: string[],
+    signal?: AbortSignal
+  ) {
+    signal?.throwIfAborted();
+    if (
+      this.build ||
+      !this.autoCleanup ||
+      !this.recreate ||
+      this.environmentFile ||
+      this.profiles.length ||
+      Object.keys(this.environment).length ||
+      Object.keys(this.clientOptions).length
+    ) {
+      throw new Error("Unsupported native Podman Compose options");
+    }
+    const pull = this.pullPolicy.shouldPull();
+    if (pull !== false && pull !== "never") {
+      throw new Error("Native Podman Compose requires cached images");
+    }
+    const options = { filePath: this.composeFilePath, files: this.composeFiles, projectName };
+    const native = new NativeComposeEnvironment(client);
+    const containers = await native.up(
+      options,
+      services,
+      signal,
+      this.waitStrategy,
+      this.defaultWaitStrategy,
+      this.startupTimeoutMs
+    );
+    return new StartedDockerComposeEnvironment(containers, options, native);
   }
 
   private getProjectName(): string {
