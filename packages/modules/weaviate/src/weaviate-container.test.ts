@@ -1,4 +1,3 @@
-import weaviate from "weaviate-ts-client";
 import { getImage } from "../../../testcontainers/src/utils/test-helper";
 import { WeaviateContainer } from "./weaviate-container";
 
@@ -15,15 +14,10 @@ describe("WeaviateContainer", { timeout: 100_000 }, () => {
   });
 
   it("should connect to Weaviate", async () => {
-    // connectWeaviateWithClient {
+    // connectWeaviateHttp {
     await using container = await new WeaviateContainer(IMAGE).start();
 
-    const client = weaviate.client({
-      scheme: "http",
-      host: container.getHttpHostAddress(),
-    });
-
-    const res = await client.misc.metaGetter().do();
+    const res = await getMetadata(container.getHttpHostAddress());
     expect(res.version).toBeDefined();
     // }
   });
@@ -44,12 +38,7 @@ describe("WeaviateContainer", { timeout: 100_000 }, () => {
 
     await using container = await new WeaviateContainer(IMAGE).withEnvironment(environment).start();
 
-    const client = weaviate.client({
-      scheme: "http",
-      host: container.getHttpHostAddress(),
-    });
-
-    const res = await client.misc.metaGetter().do();
+    const res = await getMetadata(container.getHttpHostAddress());
     expect(res.version).toBeDefined();
     expect(res.modules).toBeDefined();
     enableModules.forEach((module) => {
@@ -58,3 +47,11 @@ describe("WeaviateContainer", { timeout: 100_000 }, () => {
     // }
   });
 });
+
+// weaviateMetadataHelper {
+async function getMetadata(address: string) {
+  const response = await fetch(`http://${address}/v1/meta`);
+  expect(response.ok).toBe(true);
+  return (await response.json()) as { version: string; modules: Record<string, unknown> };
+}
+// }
