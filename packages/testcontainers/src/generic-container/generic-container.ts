@@ -1,11 +1,10 @@
-import { promises as fs } from "node:fs";
 import type { Readable } from "node:stream";
-import archiver from "archiver";
 import AsyncLock from "async-lock";
 import type { Container, ContainerCreateOptions, ContainerInspectInfo, HostConfig } from "dockerode";
 import { containerLog, hash, log, toNanos } from "../common";
 import { type ContainerRuntimeClient, getContainerRuntimeClient, ImageName } from "../container-runtime";
 import { CONTAINER_STATUSES } from "../container-runtime/clients/container/types";
+import { unsupported } from "../container-runtime/libpod/transport";
 import type { StartedNetwork } from "../network/network";
 // biome-ignore lint/suspicious/noImportCycles: Ryuk and sshd run as GenericContainers; only dereferenced at runtime
 import { PortForwarderInstance, SSHD_IMAGE } from "../port-forwarder/port-forwarder";
@@ -33,6 +32,8 @@ import { createLabels, LABEL_TESTCONTAINERS_CONTAINER_HASH, LABEL_TESTCONTAINERS
 import { mapInspectResult } from "../utils/map-inspect-result";
 import { getContainerPort, getProtocol, hasHostBinding, type PortWithOptionalBinding } from "../utils/port";
 import { type ImagePullPolicy, PullPolicy } from "../utils/pull-policy";
+import { type StartedVolume, volumeName } from "../volume/volume";
+import { acceptsNativeWait, nativeWait } from "../wait-strategies/native-wait";
 import { selectWaitStrategy } from "../wait-strategies/utils/wait-strategy-selector";
 import { waitForContainer } from "../wait-strategies/wait-for-container";
 import type { WaitStrategy } from "../wait-strategies/wait-strategy";
@@ -41,8 +42,15 @@ import { GenericContainerBuilder } from "./generic-container-builder";
 import { inspectContainerUntilPortsExposed } from "./inspect-container-util-ports-exposed";
 // biome-ignore lint/suspicious/noImportCycles: Ryuk and sshd run as GenericContainers; only dereferenced at runtime
 import { StartedGenericContainer } from "./started-generic-container";
+import { uploadArchive } from "./upload-archive";
 
 const reusableContainerCreationLock = new AsyncLock();
+
+function binds(bindMounts: BindMount[]): string[] {
+  return bindMounts
+    .map((bindMount) => ({ mode: "rw", ...bindMount }))
+    .map(({ source, target, mode }) => `${source}:${target}:${mode}`);
+}
 
 export class GenericContainer implements TestContainer {
   public static fromDockerfile(context: string, dockerfileName = "Dockerfile"): GenericContainerBuilder {
@@ -61,6 +69,7 @@ export class GenericContainer implements TestContainer {
   protected autoCleanup = true;
   protected autoRemove = true;
   protected networkMode?: string;
+  private readonly volumeMounts: BindMount[] = [];
   protected networkAliases: string[] = [];
   protected pullPolicy: ImagePullPolicy = PullPolicy.defaultPolicy();
   protected logConsumer?: (stream: Readable) => unknown;
@@ -91,9 +100,27 @@ export class GenericContainer implements TestContainer {
 
   protected containerStarting?(inspectResult: InspectResult, reused: boolean): Promise<void>;
 
+  private validateNativeOptions(): void {
+    if (this.reuse || !this.autoCleanup || !this.autoRemove || this.isHelperContainer()) {
+      unsupported("Reuse, cleanup opt-out or Docker helpers");
+    }
+    if (this.waitStrategy && !acceptsNativeWait(this.waitStrategy)) {
+      unsupported("Custom Dockerode waits");
+    }
+    if (this.networkAliases.length && !this.networkMode) {
+      unsupported("Aliases without a custom network");
+    }
+  }
+
   public async start(): Promise<StartedTestContainer> {
     const shouldPull = this.pullPolicy.shouldPull();
     const client = await getContainerRuntimeClient();
+    if (this.volumeMounts.length && client.provider !== "podman") {
+      throw new Error("Managed volumes require native Podman");
+    }
+    if (client.provider === "podman") {
+      this.validateNativeOptions();
+    }
     if (shouldPull === "never") {
       if (!(await client.image.exists(this.imageName))) {
         throw new Error(`Image "${this.imageName.string}" does not exist locally and pull policy is "never"`);
@@ -109,6 +136,32 @@ export class GenericContainer implements TestContainer {
       await this.beforeContainerCreated();
     }
 
+    await this.configureNetwork(client);
+
+    this.createOpts.Labels = { ...createLabels(), ...this.createOpts.Labels };
+
+    if (process.env.TESTCONTAINERS_REUSE_ENABLE !== "false" && this.reuse) {
+      return this.reuseOrStartContainer(client);
+    }
+
+    if (client.provider !== "podman" && !this.isReaper() && this.autoCleanup) {
+      const reaper = await getReaper(client);
+      this.createOpts.Labels = { ...this.createOpts.Labels, [LABEL_TESTCONTAINERS_SESSION_ID]: reaper.sessionId };
+    }
+
+    return this.startContainer(client);
+  }
+
+  private async configureNetwork(client: ContainerRuntimeClient) {
+    if (client.provider === "podman") {
+      this.hostConfig.NetworkMode = this.networkMode;
+      if (this.networkMode && this.networkAliases.length) {
+        this.createOpts.NetworkingConfig = {
+          EndpointsConfig: { [this.networkMode]: { Aliases: this.networkAliases } },
+        };
+      }
+      return;
+    }
     if (!this.isHelperContainer() && PortForwarderInstance.isRunning()) {
       const portForwarder = await PortForwarderInstance.getInstance();
       this.hostConfig.ExtraHosts = [
@@ -117,19 +170,6 @@ export class GenericContainer implements TestContainer {
       ];
     }
     this.hostConfig.NetworkMode = this.networkAliases.length > 0 ? undefined : this.networkMode;
-
-    this.createOpts.Labels = { ...createLabels(), ...this.createOpts.Labels };
-
-    if (process.env.TESTCONTAINERS_REUSE_ENABLE !== "false" && this.reuse) {
-      return this.reuseOrStartContainer(client);
-    }
-
-    if (!this.isReaper() && this.autoCleanup) {
-      const reaper = await getReaper(client);
-      this.createOpts.Labels = { ...this.createOpts.Labels, [LABEL_TESTCONTAINERS_SESSION_ID]: reaper.sessionId };
-    }
-
-    return this.startContainer(client);
   }
 
   protected async selectWaitStrategy(
@@ -196,9 +236,34 @@ export class GenericContainer implements TestContainer {
   }
 
   private async startContainer(client: ContainerRuntimeClient): Promise<StartedTestContainer> {
-    const container = await client.container.create({ ...this.createOpts, HostConfig: this.hostConfig });
+    const opts = { ...this.createOpts, HostConfig: this.hostConfig };
+    if (this.volumeMounts.length) {
+      opts.HostConfig = { ...this.hostConfig, Binds: [...(this.hostConfig.Binds ?? []), ...binds(this.volumeMounts)] };
+    }
+    const container = this.volumeMounts.length
+      ? await client.container.create(
+          opts,
+          this.volumeMounts.map((mount) => mount.source)
+        )
+      : await client.container.create(opts);
 
-    await this.connectContainerToNetworks(client, container);
+    if (client.provider !== "podman") {
+      await this.connectContainerToNetworks(client, container);
+      return this.startCreatedContainer(client, container);
+    }
+    try {
+      return await this.startCreatedContainer(client, container);
+    } catch (error) {
+      await client.container.stop(container, { timeout: 0 }).catch(() => undefined);
+      await client.container.remove(container, { removeVolumes: false }).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async startCreatedContainer(
+    client: ContainerRuntimeClient,
+    container: Container
+  ): Promise<StartedTestContainer> {
     await this.copyToCreatedContainer(client, container);
 
     log.info(`Starting container for image "${this.createOpts.Image}"...`, { containerId: container.id });
@@ -224,6 +289,7 @@ export class GenericContainer implements TestContainer {
       await this.containerStarting(mappedInspectResult, false);
     }
 
+    const deadline = this.secondWaitDeadline(client);
     const waitStrategy = await this.selectWaitStrategy(client, inspectResult);
     if (this.startupTimeoutMs !== undefined) {
       waitStrategy.withStartupTimeout(this.startupTimeoutMs);
@@ -241,11 +307,43 @@ export class GenericContainer implements TestContainer {
       this.autoRemove
     );
 
+    if (this.prepareContainerForWait) {
+      await this.prepareContainerForWait(startedContainer, mappedInspectResult);
+      const readiness = await this.secondWaitStrategy(client, container, deadline);
+      await waitForContainer(client, container, readiness, boundPorts);
+    }
+
     if (this.containerStarted) {
       await this.containerStarted(startedContainer, mappedInspectResult, false);
     }
 
     return startedContainer;
+  }
+
+  private secondWaitDeadline(client: ContainerRuntimeClient): number | undefined {
+    if (client.provider === "podman" && this.prepareContainerForWait && this.startupTimeoutMs !== undefined) {
+      return Date.now() + this.startupTimeoutMs;
+    }
+    return undefined;
+  }
+
+  private async secondWaitStrategy(
+    client: ContainerRuntimeClient,
+    container: Container,
+    deadline?: number
+  ): Promise<WaitStrategy> {
+    const current = await client.container.inspect(container);
+    if (current.Id !== container.id) {
+      throw new Error("Container identity changed before readiness check");
+    }
+    const readiness = await this.selectWaitStrategy(client, current);
+    if (client.provider === "podman") {
+      return nativeWait(readiness, deadline);
+    }
+    if (this.startupTimeoutMs !== undefined) {
+      readiness.withStartupTimeout(this.startupTimeoutMs);
+    }
+    return readiness;
   }
 
   private async connectContainerToNetworks(client: ContainerRuntimeClient, container: Container): Promise<void> {
@@ -272,38 +370,15 @@ export class GenericContainer implements TestContainer {
 
   private async copyToCreatedContainer(client: ContainerRuntimeClient, container: Container): Promise<void> {
     if (this.filesToCopy.length > 0 || this.directoriesToCopy.length > 0 || this.contentsToCopy.length > 0) {
-      const archive = await this.createArchiveToCopyToContainer();
-      await Promise.all([
-        archive.finalize(),
-        client.container.putArchive(container, archive, "/", this.copyToContainerOptions),
-      ]);
+      await uploadArchive(
+        { files: this.filesToCopy, directories: this.directoriesToCopy, contents: this.contentsToCopy },
+        (archive) => client.container.putArchive(container, archive, "/", this.copyToContainerOptions)
+      );
     }
 
     for (const archive of this.archivesToCopy) {
       await client.container.putArchive(container, archive.tar, archive.target, this.copyToContainerOptions);
     }
-  }
-
-  private async createArchiveToCopyToContainer(): Promise<archiver.Archiver> {
-    const tar = archiver("tar");
-    const filesToCopyWithStats = await Promise.all(
-      this.filesToCopy.map(async (fileToCopy) => ({
-        ...fileToCopy,
-        stats: await fs.stat(fileToCopy.source),
-      }))
-    );
-
-    for (const { source, target, mode, stats } of filesToCopyWithStats) {
-      tar.file(source, { name: target, mode, stats });
-    }
-    for (const { source, target, mode } of this.directoriesToCopy) {
-      tar.directory(source, target, { mode });
-    }
-    for (const { content, target, mode } of this.contentsToCopy) {
-      tar.append(content, { name: target, mode });
-    }
-
-    return tar;
   }
 
   private async consumeContainerLogs(client: ContainerRuntimeClient, container: Container): Promise<void> {
@@ -319,6 +394,8 @@ export class GenericContainer implements TestContainer {
       }
     }
   }
+
+  protected prepareContainerForWait?(container: StartedTestContainer, inspectResult: InspectResult): Promise<void>;
 
   protected containerStarted?(
     container: StartedTestContainer,
@@ -452,10 +529,13 @@ export class GenericContainer implements TestContainer {
     return Object.hasOwn(this.createOpts.ExposedPorts ?? {}, `${containerPort}/${protocol}`);
   }
 
+  public withVolumeMount(volume: StartedVolume, target: string, mode: "ro" | "rw" = "rw"): this {
+    this.volumeMounts.push({ source: volumeName(volume), target, mode });
+    return this;
+  }
+
   public withBindMounts(bindMounts: BindMount[]): this {
-    this.hostConfig.Binds = bindMounts
-      .map((bindMount) => ({ mode: "rw", ...bindMount }))
-      .map(({ source, target, mode }) => `${source}:${target}:${mode}`);
+    this.hostConfig.Binds = binds(bindMounts);
     return this;
   }
 

@@ -9,7 +9,8 @@ export const waitForContainer = async (
   container: Container,
   waitStrategy: WaitStrategy,
   boundPorts: BoundPorts,
-  startTime?: Date
+  startTime?: Date,
+  cleanup: "automatic" | "caller" = "automatic"
 ): Promise<void> => {
   log.debug(`Waiting for container to be ready...`, { containerId: container.id });
 
@@ -18,6 +19,9 @@ export const waitForContainer = async (
     log.info(`Container is ready`, { containerId: container.id });
   } catch (err) {
     log.error(`Container failed to be ready: ${err}`, { containerId: container.id });
+    if (cleanup === "caller") {
+      throw err;
+    }
     try {
       await client.container.stop(container, { timeout: 0 });
       await client.container.remove(container, { removeVolumes: true });

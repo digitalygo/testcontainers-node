@@ -3,6 +3,8 @@ import type { ImageBuildOptions } from "dockerode";
 import { log, RandomUuid, type Uuid } from "../common";
 import { getAuthConfig, getContainerRuntimeClient, ImageName } from "../container-runtime";
 import type { AuthConfig } from "../container-runtime/auth/types";
+import { nativeContext } from "../container-runtime/clients/image/build-context";
+import { buildTag, validateDockerfile } from "../container-runtime/libpod/build";
 // biome-ignore lint/suspicious/noImportCycles: Ryuk and sshd run as GenericContainers; only dereferenced at runtime
 import { getReaper } from "../reaper/reaper";
 import type { BuildArgs, RegistryConfig } from "../types";
@@ -73,15 +75,22 @@ export class GenericContainerBuilder {
     }
 
     const client = await getContainerRuntimeClient();
-    const reaper = await getReaper(client);
+    const reaper = client.provider === "podman" ? undefined : await getReaper(client);
 
     const imageName = ImageName.fromString(image);
-    const dockerfile = path.resolve(this.context, this.dockerfileName);
+    let context = this.context;
+    let dockerfileName = this.dockerfileName;
+    if (client.provider === "podman") {
+      buildTag(image);
+      dockerfileName = validateDockerfile(dockerfileName);
+      context = (await nativeContext(context, dockerfileName)).root;
+    }
+    const dockerfile = path.resolve(context, dockerfileName);
 
     const imageNames = await getDockerfileImages(dockerfile, this.buildArgs);
     const registryConfig = await this.getRegistryConfig(client.info.containerRuntime.indexServerAddress, imageNames);
     const labels = createLabels();
-    if (options.deleteOnExit) {
+    if (options.deleteOnExit && reaper) {
       labels[LABEL_TESTCONTAINERS_SESSION_ID] = reaper.sessionId;
     }
 
@@ -89,7 +98,7 @@ export class GenericContainerBuilder {
 
     const buildOptions: ImageBuildOptions = {
       t: imageName.string,
-      dockerfile: this.dockerfileName,
+      dockerfile: dockerfileName,
       buildargs: this.buildArgs,
       nocache: !this.cache,
       // @ts-expect-error Dockerode types don't yet include identityToken
@@ -104,7 +113,11 @@ export class GenericContainerBuilder {
       buildOptions.pull = true;
     }
 
-    await client.image.build(this.context, buildOptions);
+    if (client.provider === "podman") {
+      await client.image.build(context, buildOptions, options.deleteOnExit);
+    } else {
+      await client.image.build(this.context, buildOptions);
+    }
 
     const container = new GenericContainer(imageName.string);
     if (!(await client.image.exists(imageName))) {

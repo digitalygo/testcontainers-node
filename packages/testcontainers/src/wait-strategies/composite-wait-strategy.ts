@@ -10,6 +10,10 @@ export class CompositeWaitStrategy extends AbstractWaitStrategy {
     super();
   }
 
+  public every(predicate: (strategy: WaitStrategy) => boolean): boolean {
+    return this.waitStrategies.every(predicate);
+  }
+
   public async waitUntilReady(container: Dockerode.Container, boundPorts: BoundPorts, startTime?: Date): Promise<void> {
     log.debug(`Waiting for composite...`, { containerId: container.id });
 

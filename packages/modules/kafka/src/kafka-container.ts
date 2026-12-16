@@ -1,17 +1,14 @@
 import { satisfies } from "compare-versions";
 import {
   AbstractStartedContainer,
-  BoundPorts,
   type Content,
   GenericContainer,
-  getContainerRuntimeClient,
   type InspectResult,
   RandomUuid,
   type StartedTestContainer,
   type Uuid,
   Wait,
   type WaitStrategy,
-  waitForContainer,
 } from "testcontainers";
 
 const KAFKA_PORT = 9093;
@@ -159,7 +156,7 @@ export class KafkaContainer extends GenericContainer {
     return new StartedKafkaContainer(await super.start());
   }
 
-  protected override async containerStarted(
+  protected override async prepareContainerForWait(
     container: StartedTestContainer,
     inspectResult: InspectResult
   ): Promise<void> {
@@ -187,19 +184,13 @@ export class KafkaContainer extends GenericContainer {
     command += "/etc/confluent/docker/run \n";
     await container.copyContentToContainer([{ content: command, target: STARTER_SCRIPT, mode: 0o777 }]);
 
-    const client = await getContainerRuntimeClient();
-    const dockerContainer = client.container.getById(container.getId());
-    const dockerInspectResult = await client.container.inspect(dockerContainer);
-    const boundPorts = BoundPorts.fromInspectResult(client.info.containerRuntime.hostIps, inspectResult).filter(
-      this.exposedPorts
-    );
     this.waitStrategy = this.originalWaitStrategy;
-    const waitStrategy = await this.selectWaitStrategy(client, dockerInspectResult);
-    if (this.startupTimeoutMs !== undefined) {
-      waitStrategy.withStartupTimeout(this.startupTimeoutMs);
-    }
-    await waitForContainer(client, dockerContainer, waitStrategy, boundPorts);
+  }
 
+  protected override async containerStarted(
+    container: StartedTestContainer,
+    _inspectResult: InspectResult
+  ): Promise<void> {
     if (this.saslSslConfig && this.mode !== KafkaMode.KRAFT) {
       await this.createUser(container, this.saslSslConfig.sasl);
     }

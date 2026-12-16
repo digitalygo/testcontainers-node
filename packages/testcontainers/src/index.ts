@@ -1,6 +1,9 @@
 export { IntervalRetry, log, RandomUuid, Retry, randomUuid, Uuid } from "./common";
 export { ContainerRuntimeClient, getContainerRuntimeClient, ImageName } from "./container-runtime";
-export { DockerComposeEnvironment } from "./docker-compose-environment/docker-compose-environment";
+export {
+  type ComposeUpOptions,
+  DockerComposeEnvironment,
+} from "./docker-compose-environment/docker-compose-environment";
 export { DownedDockerComposeEnvironment } from "./docker-compose-environment/downed-docker-compose-environment";
 export { StartedDockerComposeEnvironment } from "./docker-compose-environment/started-docker-compose-environment";
 export { StoppedDockerComposeEnvironment } from "./docker-compose-environment/stopped-docker-compose-environment";
@@ -38,6 +41,7 @@ export { LABEL_TESTCONTAINERS_SESSION_ID } from "./utils/labels";
 export { getContainerPort, hasHostBinding, PortWithBinding, PortWithOptionalBinding } from "./utils/port";
 export { PortGenerator, RandomPortGenerator } from "./utils/port-generator";
 export { ImagePullPolicy, PullPolicy } from "./utils/pull-policy";
+export { type StartedVolume, Volume } from "./volume/volume";
 export { HttpWaitStrategyOptions } from "./wait-strategies/http-wait-strategy";
 export { StartupCheckStrategy, StartupStatus } from "./wait-strategies/startup-check-strategy";
 export { Wait } from "./wait-strategies/wait";

@@ -8,18 +8,17 @@ npm install @testcontainers/weaviate --save-dev
 
 ## Examples
 
-These examples use the following libraries:
-
-- [weaviate-ts-client](https://www.npmjs.com/package/weaviate-ts-client)
-
-        npm install weaviate-ts-client
-
 Choose an image from the [container registry](https://hub.docker.com/r/semitechnologies/weaviate) and substitute `IMAGE`.
+Both examples use this helper to read Weaviate metadata with Node.js's built-in `fetch`:
+
+<!--codeinclude-->
+[](../../packages/modules/weaviate/src/weaviate-container.test.ts) inside_block:weaviateMetadataHelper
+<!--/codeinclude-->
 
 ### Connect
 
 <!--codeinclude-->
-[](../../packages/modules/weaviate/src/weaviate-container.test.ts) inside_block:connectWeaviateWithClient
+[](../../packages/modules/weaviate/src/weaviate-container.test.ts) inside_block:connectWeaviateHttp
 <!--/codeinclude-->
 
 ### With modules

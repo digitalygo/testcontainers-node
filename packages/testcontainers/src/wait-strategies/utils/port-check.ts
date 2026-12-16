@@ -2,6 +2,7 @@ import { Socket } from "node:net";
 import type Dockerode from "dockerode";
 import { log } from "../../common";
 import type { ContainerRuntimeClient } from "../../container-runtime";
+import { drain } from "./drain";
 
 export interface PortCheck {
   isBound(port: number | string): Promise<boolean>;
@@ -43,7 +44,8 @@ export class InternalPortCheck implements PortCheck {
 
   constructor(
     private readonly client: ContainerRuntimeClient,
-    private readonly container: Dockerode.Container
+    private readonly container: Dockerode.Container,
+    private readonly drainOnFailure = false
   ) {}
 
   public async isBound(port: number | string): Promise<boolean> {
@@ -62,9 +64,8 @@ export class InternalPortCheck implements PortCheck {
       ["/bin/bash", "-c", `</dev/tcp/localhost/${portNumber}`],
     ];
 
-    const commandResults = await Promise.all(
-      commands.map((command) => this.client.container.exec(this.container, command, { log: false }))
-    );
+    const pending = commands.map((command) => this.client.container.exec(this.container, command, { log: false }));
+    const commandResults = await (this.drainOnFailure ? drain(pending) : Promise.all(pending));
     const isBound = commandResults.some((result) => result.exitCode === 0);
 
     // https://www.gnu.org/software/bash/manual/html_node/Exit-Status.html

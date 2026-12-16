@@ -5,6 +5,9 @@ import { PortForwarderInstance } from "./port-forwarder/port-forwarder";
 // biome-ignore lint/complexity/noStaticOnlyClass: public API surface, kept as a class for backwards compatibility
 export class TestContainers {
   public static async exposeHostPorts(...ports: number[]): Promise<void> {
+    if (process.env.TESTCONTAINERS_PROVIDER === "podman") {
+      throw new Error("Host port forwarding is unsupported with native Podman");
+    }
     const portForwarder = await PortForwarderInstance.getInstance();
 
     await Promise.all(

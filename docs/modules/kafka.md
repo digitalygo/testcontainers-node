@@ -8,15 +8,24 @@ npm install @testcontainers/kafka --save-dev
 
 ## Examples
 
-### Kafka 8.x
+These examples use [@platformatic/kafka](https://www.npmjs.com/package/@platformatic/kafka).
 
-These examples use the following libraries:
+```bash
+npm install @platformatic/kafka --save-dev
+```
 
-- [@confluentinc/kafka-javascript](https://www.npmjs.com/package/@confluentinc/kafka-javascript)
-
-        npm install @confluentinc/kafka-javascript
+```typescript
+import { once } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import { type BaseOptions, Consumer, Producer } from "@platformatic/kafka";
+import { KafkaContainer, type SaslSslListenerOptions, type StartedKafkaContainer } from "@testcontainers/kafka";
+```
 
 Choose an image from the [container registry](https://hub.docker.com/r/confluentinc/cp-kafka) and substitute `IMAGE`.
+For SSL, set `certificatesDir` to the directory containing your test keystore, truststore and CA certificate. The server certificate must cover the broker hostname or IP address.
+
+### Kafka 8.x
 
 #### Produce/consume a message
 
@@ -35,14 +44,6 @@ Choose an image from the [container registry](https://hub.docker.com/r/confluent
 ---
 
 ### Kafka 7.x
-
-These examples use the following libraries:
-
-- [@confluentinc/kafka-javascript](https://www.npmjs.com/package/@confluentinc/kafka-javascript)
-
-        npm install @confluentinc/kafka-javascript
-
-Choose an image from the [container registry](https://hub.docker.com/r/confluentinc/cp-kafka) and substitute `IMAGE`.
 
 #### Produce/consume a message
 

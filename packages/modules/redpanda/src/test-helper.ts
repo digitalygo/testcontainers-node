@@ -1,31 +1,24 @@
-import { KafkaJS } from "@confluentinc/kafka-javascript";
+import { once } from "node:events";
+import { Consumer, Producer } from "@platformatic/kafka";
 import type { StartedRedpandaContainer } from "./redpanda-container";
 
 // redpandaTestHelper {
 export async function assertMessageProducedAndConsumed(container: StartedRedpandaContainer) {
-  const kafka = new KafkaJS.Kafka({
-    kafkaJS: {
-      logLevel: KafkaJS.logLevel.NOTHING,
-      brokers: [container.getBootstrapServers()],
-    },
-  });
+  const bootstrapBrokers = [container.getBootstrapServers()];
+  const producer = new Producer({ bootstrapBrokers, clientId: "test-producer", autocreateTopics: true });
+  try {
+    await producer.send({ messages: [{ topic: "test-topic", value: Buffer.from("test message") }] });
+  } finally {
+    await producer.close();
+  }
 
-  const producer = kafka.producer();
-  await producer.connect();
-  const consumer = kafka.consumer({ kafkaJS: { groupId: "test-group", fromBeginning: true } });
-  await consumer.connect();
-
-  await producer.send({ topic: "test-topic", messages: [{ value: "test message" }] });
-  await consumer.subscribe({ topic: "test-topic" });
-
-  const consumedMessage = await new Promise((resolve) =>
-    consumer.run({
-      eachMessage: async ({ message }) => resolve(message.value?.toString()),
-    })
-  );
-  expect(consumedMessage).toBe("test message");
-
-  await consumer.disconnect();
-  await producer.disconnect();
+  const consumer = new Consumer({ bootstrapBrokers, clientId: "test-consumer", groupId: "test-group" });
+  try {
+    const stream = await consumer.consume({ topics: ["test-topic"], mode: "earliest" });
+    const [message] = await once(stream, "data", { signal: AbortSignal.timeout(30_000) });
+    expect(message.value.toString()).toBe("test message");
+  } finally {
+    await consumer.close(true);
+  }
 }
 // }

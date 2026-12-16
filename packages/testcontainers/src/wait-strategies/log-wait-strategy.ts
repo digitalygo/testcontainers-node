@@ -25,6 +25,9 @@ export class LogWaitStrategy extends AbstractWaitStrategy {
     const stream = await client.container.logs(container, { since: startTime ? startTime.getTime() / 1000 : 0 });
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
+        if (client.provider === "podman") {
+          stream.destroy();
+        }
         const message = `Log message "${this.message}" not received after ${this.startupTimeoutMs}ms`;
         log.error(message, { containerId: container.id });
         reject(new Error(message));
@@ -52,6 +55,12 @@ export class LogWaitStrategy extends AbstractWaitStrategy {
         }
       };
 
+      if (client.provider === "podman") {
+        stream.once("error", (error) => {
+          clearTimeout(timeout);
+          reject(error);
+        });
+      }
       byline(stream)
         .on("data", lineProcessor)
         .on("err", lineProcessor)

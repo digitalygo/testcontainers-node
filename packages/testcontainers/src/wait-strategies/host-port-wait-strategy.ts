@@ -2,19 +2,25 @@ import type Dockerode from "dockerode";
 import { IntervalRetry, log } from "../common";
 import { getContainerRuntimeClient } from "../container-runtime";
 import type { BoundPorts } from "../utils/bound-ports";
+import { drain } from "./utils/drain";
 import { HostPortCheck, InternalPortCheck, type PortCheck } from "./utils/port-check";
 import { AbstractWaitStrategy } from "./wait-strategy";
 
 export class HostPortWaitStrategy extends AbstractWaitStrategy {
+  constructor(private readonly drainOnFailure = false) {
+    super();
+  }
+
   public async waitUntilReady(container: Dockerode.Container, boundPorts: BoundPorts): Promise<void> {
     const client = await getContainerRuntimeClient();
     const hostPortCheck = new HostPortCheck(client);
-    const internalPortCheck = new InternalPortCheck(client, container);
+    const internalPortCheck = new InternalPortCheck(client, container, this.drainOnFailure);
 
-    await Promise.all([
+    const checks = [
       this.waitForHostPorts(hostPortCheck, container, boundPorts),
       this.waitForInternalPorts(internalPortCheck, container, boundPorts),
-    ]);
+    ];
+    await (this.drainOnFailure ? drain(checks) : Promise.all(checks));
   }
 
   private async waitForHostPorts(

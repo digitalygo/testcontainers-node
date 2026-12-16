@@ -35,6 +35,9 @@ let reaper: Reaper;
 let reaperSessionId: string;
 
 export async function getReaper(client: ContainerRuntimeClient): Promise<Reaper> {
+  if (client.provider === "podman") {
+    throw new Error("Ryuk is unsupported with native Podman");
+  }
   if (reaper) {
     return reaper;
   }

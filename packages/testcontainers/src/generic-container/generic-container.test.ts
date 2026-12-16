@@ -1,6 +1,8 @@
+import { stat } from "node:fs/promises";
 import path from "node:path";
-import archiver from "archiver";
+import { Readable } from "node:stream";
 import getPort from "get-port";
+import tarStream from "tar-stream";
 import { RandomUuid } from "../common";
 import { getContainerRuntimeClient } from "../container-runtime";
 import { PullPolicy } from "../utils/pull-policy";
@@ -514,9 +516,11 @@ describe("GenericContainer", { timeout: 180_000 }, () => {
       .withExposedPorts(8080)
       .start();
 
-    await container.copyDirectoriesToContainer([{ source, target }]);
+    await container.copyDirectoriesToContainer([{ source, target, mode: 0o777 }]);
 
     expect((await container.exec("cat /tmp/test.txt")).output).toEqual(expect.stringContaining("hello world"));
+    const mode = process.platform === "win32" ? 0o666 : (await stat(path.join(source, "test.txt"))).mode & 0o777;
+    expect((await container.exec(["stat", "-c", "%a", "/tmp/test.txt"])).output.trim()).toBe(mode.toString(8));
   });
 
   it("should copy content to container", async () => {
@@ -556,6 +560,26 @@ describe("GenericContainer", { timeout: 180_000 }, () => {
     expect((await container.exec(["cat", target])).output).toEqual(expect.stringContaining(content));
   });
 
+  it("should copy direct archives alongside generated content before and after start", async () => {
+    function archive(content: string) {
+      const pack = tarStream.pack();
+      pack.entry({ name: "direct.txt" }, content);
+      pack.finalize();
+      return Readable.from(pack);
+    }
+
+    await using container = await new GenericContainer("cristianrgreco/testcontainer:1.1.14")
+      .withCopyContentToContainer([{ target: "/tmp/generated.txt", content: Readable.from(["hello"]) }])
+      .withCopyArchivesToContainer([{ tar: archive("before"), target: "/tmp" }])
+      .withCopyToContainerOptions({ noOverwriteDirNonDir: true })
+      .withExposedPorts(8080)
+      .start();
+
+    expect((await container.exec(["cat", "/tmp/generated.txt", "/tmp/direct.txt"])).output).toBe("hellobefore");
+    await container.copyArchiveToContainer(archive("after"), "/tmp", { noOverwriteDirNonDir: true });
+    expect((await container.exec(["cat", "/tmp/direct.txt"])).output).toBe("after");
+  });
+
   // https://github.com/containers/podman/issues/27538
   if (!process.env.CI_PODMAN) {
     it("should copy archive to started container with ownership when copyUIDGID is enabled", async () => {
@@ -567,11 +591,11 @@ describe("GenericContainer", { timeout: 180_000 }, () => {
         .withExposedPorts(8080)
         .start();
 
-      const tar = archiver("tar");
-      tar.append("hello world", { name: targetWithCopyOwnership.slice(1), uid, gid } as archiver.EntryData);
+      const tar = tarStream.pack();
+      tar.entry({ name: targetWithCopyOwnership.slice(1), uid, gid }, "hello world");
       tar.finalize();
 
-      await container.copyArchiveToContainer(tar, "/", { copyUIDGID: true });
+      await container.copyArchiveToContainer(Readable.from(tar), "/", { copyUIDGID: true });
 
       expect((await container.exec(["stat", "-c", "%u:%g", targetWithCopyOwnership])).output.trim()).toEqual(
         `${uid}:${gid}`
@@ -582,14 +606,14 @@ describe("GenericContainer", { timeout: 180_000 }, () => {
       const uid = 4242;
       const gid = 4343;
       const targetWithCopyOwnership = "/tmp/with-copy-archives-copyuidgid.txt";
-      const tar = archiver("tar");
-      tar.append("hello world", { name: targetWithCopyOwnership.slice(1), uid, gid } as archiver.EntryData);
+      const tar = tarStream.pack();
+      tar.entry({ name: targetWithCopyOwnership.slice(1), uid, gid }, "hello world");
       tar.finalize();
 
       await using containerWithCopyOwnership = await new GenericContainer("cristianrgreco/testcontainer:1.1.14")
         .withCopyArchivesToContainer([
           {
-            tar,
+            tar: Readable.from(tar),
             target: "/",
           },
         ])

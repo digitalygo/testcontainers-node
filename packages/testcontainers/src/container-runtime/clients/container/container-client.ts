@@ -30,7 +30,12 @@ export interface ContainerClient {
     options?: CopyToContainerOptions
   ): Promise<void>;
   list(): Promise<ContainerInfo[]>;
-  create(opts: ContainerCreateOptions): Promise<Container>;
+  createVolume?(): Promise<string>;
+  createManagedVolume?(
+    labels: Record<string, string>,
+    signal?: AbortSignal
+  ): Promise<{ name: string; remove(): Promise<void> }>;
+  create(opts: ContainerCreateOptions, managedVolumes?: string[]): Promise<Container>;
   start(container: Container): Promise<void>;
   inspect(container: Container): Promise<ContainerInspectInfo>;
   stop(container: Container, opts?: { timeout: number }): Promise<void>;

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { findErrorBy, Producer } from "@platformatic/kafka";
 import { GenericContainer, Network } from "testcontainers";
 import { getImage } from "../../../testcontainers/src/utils/test-helper";
 import { KafkaContainer, type SaslSslListenerOptions } from "./kafka-container";
@@ -63,22 +64,32 @@ describe("KafkaContainer", { timeout: 240_000 }, () => {
 
     await using container = await new KafkaContainer(IMAGE).withSaslSslListener(saslConfig).start();
 
-    await assertMessageProducedAndConsumed(
-      container,
-      {
-        brokers: [`${container.getHost()}:${container.getMappedPort(9096)}`],
-        ssl: true,
-        sasl: {
-          mechanism: "scram-sha-512",
-          username: "app-user",
-          password: "userPassword",
-        },
-      },
-      {
-        "ssl.ca.location": path.resolve(certificatesDir, "kafka.client.truststore.pem"),
-      }
-    );
+    const bootstrapBrokers = [`${container.getHost()}:${container.getMappedPort(9096)}`];
+    const tls = { ca: fs.readFileSync(path.resolve(certificatesDir, "kafka.client.truststore.pem")) };
+    const sasl = { mechanism: "SCRAM-SHA-512", username: "app-user", password: "userPassword" } as const;
+    await assertMessageProducedAndConsumed(container, { bootstrapBrokers, tls, sasl });
     // }
+
+    for (const [options, property, code] of [
+      [{ tls: {}, sasl }, "code", "SELF_SIGNED_CERT_IN_CHAIN"],
+      [{ tls, sasl: { ...sasl, password: "wrong-password" } }, "apiId", "SASL_AUTHENTICATION_FAILED"],
+    ] as const) {
+      const producer = new Producer({
+        clientId: "test-rejection",
+        bootstrapBrokers,
+        ...options,
+        retries: 0,
+        connectTimeout: 5_000,
+        timeout: 5_000,
+      });
+      try {
+        await expect(producer.metadata({})).rejects.toSatisfy(
+          (error: Error) => findErrorBy(error, property, code) !== null
+        );
+      } finally {
+        await producer.close();
+      }
+    }
   });
 
   it(`should connect with SASL in custom network`, async () => {
@@ -105,7 +116,8 @@ describe("KafkaContainer", { timeout: 240_000 }, () => {
 
     await using _ = await new KafkaContainer(IMAGE)
       .withNetwork(network)
-      .withNetworkAliases("kafka")
+      .withHostname("kafka")
+      .withNetworkAliases("kafka", "wrong-host")
       .withSaslSslListener(saslConfig)
       .start();
 
@@ -124,7 +136,7 @@ describe("KafkaContainer", { timeout: 240_000 }, () => {
               security.protocol=SASL_SSL
               ssl.truststore.location=/truststore.pem
               ssl.truststore.type=PEM
-              ssl.endpoint.identification.algorithm=
+              ssl.endpoint.identification.algorithm=https
               sasl.mechanism=SCRAM-SHA-512
               sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required \\
                 username="app-user" \\
@@ -144,5 +156,11 @@ describe("KafkaContainer", { timeout: 240_000 }, () => {
 
     expect(exitCode).toBe(0);
     expect(output).toContain("test-topic");
+
+    const mismatch = await kafkaCliContainer.exec(
+      "kafka-topics --list --bootstrap-server wrong-host:9096 --command-config /etc/kafka/consumer.properties"
+    );
+    expect(mismatch.exitCode).not.toBe(0);
+    expect(mismatch.output).toContain("No subject alternative DNS name matching wrong-host");
   });
 });

@@ -4,7 +4,8 @@ import type { TestContainer } from "./test-container";
 type BuilderMethodName<T> = Extract<keyof T, `with${string}`>;
 
 describe("TestContainer", () => {
-  it("declares every public builder method of GenericContainer", () => {
-    expectTypeOf<Exclude<BuilderMethodName<GenericContainer>, keyof TestContainer>>().toBeNever();
+  it("keeps only withVolumeMount off the interface for existing implementers", () => {
+    type GenericOnly = Exclude<BuilderMethodName<GenericContainer>, keyof TestContainer>;
+    expectTypeOf<GenericOnly>().toEqualTypeOf<"withVolumeMount">();
   });
 });

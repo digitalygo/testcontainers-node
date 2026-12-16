@@ -1,6 +1,7 @@
 import Dockerode, { type DockerOptions } from "dockerode";
 import { isDefined, isEmptyString, log } from "../../common";
 import { LIB_VERSION } from "../../version";
+import { podmanClient } from "../libpod/client";
 import { ConfigurationStrategy } from "../strategies/configuration-strategy";
 import { NpipeSocketStrategy } from "../strategies/npipe-socket-strategy";
 import { RootlessUnixSocketStrategy } from "../strategies/rootless-unix-socket-strategy";
@@ -27,13 +28,22 @@ export class ContainerRuntimeClient {
     public readonly compose: ComposeClient,
     public readonly container: ContainerClient,
     public readonly image: ImageClient,
-    public readonly network: NetworkClient
+    public readonly network: NetworkClient,
+    public readonly provider?: "podman"
   ) {}
 }
 
 let containerRuntimeClient: ContainerRuntimeClient;
+let nativeClient: Promise<ContainerRuntimeClient> | undefined;
 
 export async function getContainerRuntimeClient(): Promise<ContainerRuntimeClient> {
+  if (process.env.TESTCONTAINERS_PROVIDER === "podman") {
+    nativeClient ??= podmanClient().catch((error) => {
+      nativeClient = undefined;
+      throw error;
+    });
+    return nativeClient;
+  }
   if (containerRuntimeClient) {
     return containerRuntimeClient;
   }
