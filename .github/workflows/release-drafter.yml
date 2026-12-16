@@ -3,10 +3,7 @@
 name: Release Drafter
 
 on:
-  push:
-    # branches to consider in the event; optional, defaults to all
-    branches:
-      - main
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -14,6 +11,7 @@ permissions:
 
 jobs:
   update_release_draft:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     steps:
       # Drafts your next Release notes as Pull Requests are merged into "main"
